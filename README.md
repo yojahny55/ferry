@@ -229,7 +229,6 @@ single JSON file; see [CONTRIBUTING.md](CONTRIBUTING.md#translations).
 - Open tabs and the split view aren't restored when Ferry restarts, and undo history lasts one
   session.
 - Right-to-left languages aren't laid out right to left yet.
-- *Open with…* (choosing among apps) isn't there yet; files open in their default app.
 - The text editor has no replace or go-to-line yet, edits files up to 5 MiB, and highlights
   files up to 256 KiB. Links in the Markdown preview aren't clickable, and images show their
   description.

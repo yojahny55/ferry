@@ -6,6 +6,11 @@ All notable changes to Ferry are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- "Open With…" in a file's menu: pick which installed app opens it, with the current default
+  marked, and an "Always use this app" box to make the pick the system default.
+
 ## [0.4.0] - 2026-11-24
 
 ### Fixed

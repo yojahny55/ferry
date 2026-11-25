@@ -69,6 +69,13 @@ enum Dialog {
     },
     /// The file changed on disk after it was opened in the editor.
     ChangedOnDisk,
+    /// Which installed app opens a file; `result` is (mime, apps) once the read finishes.
+    OpenWith {
+        path: PathBuf,
+        result: Option<Result<(String, Vec<crate::openwith::App>), String>>,
+        cursor: usize,
+        always: bool,
+    },
 }
 
 /// What to do once the editor's save finishes.
@@ -144,6 +151,8 @@ enum Action {
     /// Open in the built-in editor even if the file's type says otherwise.
     EditText(PathBuf),
     OpenExternal(PathBuf),
+    /// Pick which installed app opens a file.
+    OpenWith(PathBuf),
     CloseEditor,
     /// Save the editor; `true` overwrites changes made on disk since it was opened.
     SaveEditor(bool),
@@ -212,6 +221,11 @@ enum Loaded {
     Picked {
         paths: Vec<PathBuf>,
         result: Result<Option<PathBuf>, String>,
+    },
+    /// The apps that claim a file's type, for Open With.
+    Apps {
+        path: PathBuf,
+        result: Result<(String, Vec<crate::openwith::App>), String>,
     },
     /// Extraction finished, with what it made.
     Extracted(Result<Vec<PathBuf>, String>),
@@ -2684,6 +2698,21 @@ impl App {
                 }
             }
             Action::OpenExternal(path) => self.open_external(path),
+            Action::OpenWith(path) => {
+                self.open_dialog(Dialog::OpenWith {
+                    path: path.clone(),
+                    result: None,
+                    cursor: 0,
+                    always: false,
+                });
+                // The dialog asks gio for the apps that claim the type, off the UI thread.
+                let (tx, ctx) = (self.load_tx.clone(), self.ctx.clone());
+                std::thread::spawn(move || {
+                    let result = crate::openwith::apps(&path);
+                    let _ = tx.send(Loaded::Apps { path, result });
+                    ctx.request_repaint();
+                });
+            }
             Action::CloseEditor => self.request_close_editor(),
             Action::SaveEditor(force) => self.save_editor(force),
             Action::RemovePlace(path) => {
@@ -3992,6 +4021,12 @@ impl App {
                 Action::OpenExternal(self.targets().first().cloned().unwrap_or_default()),
                 single && !is_dir,
             ),
+            (
+                tr("Open With…"),
+                "",
+                Action::OpenWith(self.targets().first().cloned().unwrap_or_default()),
+                single && !is_dir,
+            ),
             (tr("Cut"), "Ctrl+X", Action::Cut, true),
             (tr("Copy"), "Ctrl+C", Action::Copy, true),
             (tr("Copy Path"), "Ctrl+Alt+C", Action::CopyPath, true),
@@ -4179,6 +4214,7 @@ impl App {
                     Dialog::NewFolder { .. } => Some(tr("New Folder")),
                     Dialog::NewFile { .. } => Some(tr("New Text File")),
                     Dialog::Compress { .. } => Some(tr("Compress")),
+                    Dialog::OpenWith { .. } => Some(tr("Open With")),
                     _ => None,
                 };
                 if let Some(title) = title {
@@ -4367,10 +4403,98 @@ impl App {
                         ui.add_space(4.0);
                         ui.label(RichText::new(tr("Another program saved it after you opened it here. Overwrite its changes with yours?")).color(p.fg));
                     }
+                    Dialog::OpenWith {
+                        path,
+                        result,
+                        cursor,
+                        always,
+                    } => {
+                        let name = path.file_name().unwrap_or_default().to_string_lossy();
+                        ui.label(RichText::new(name.as_ref()).size(16.0).color(p.bright));
+                        ui.add_space(4.0);
+                        let apps: &[crate::openwith::App] = match result {
+                            None => {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(RichText::new(tr("Reading the apps…")).color(p.dim));
+                                });
+                                &[]
+                            }
+                            Some(Err(e)) => {
+                                ui.label(RichText::new(e.as_str()).color(p.red));
+                                &[]
+                            }
+                            Some(Ok((_, apps))) => {
+                                if apps.is_empty() {
+                                    ui.label(
+                                        RichText::new(tr("No apps are registered for this type."))
+                                            .color(p.dim),
+                                    );
+                                } else {
+                                    let (down, up) = ctx.input(|i| (
+                                        i.key_pressed(Key::ArrowDown),
+                                        i.key_pressed(Key::ArrowUp),
+                                    ));
+                                    if down {
+                                        *cursor = (*cursor + 1).min(apps.len() - 1);
+                                    } else if up && *cursor > 0 {
+                                        *cursor -= 1;
+                                    }
+                                    // A few rows at a time, or the list would outgrow the window.
+                                    let height = f32::min(apps.len() as f32, 8.0) * 28.0;
+                                    egui::ScrollArea::vertical()
+                                        .max_height(height)
+                                        .show(ui, |ui| {
+                                            for (i, app) in apps.iter().enumerate() {
+                                                let label = if app.default {
+                                                    RichText::new(format!(
+                                                        "{}   {}",
+                                                        app.name,
+                                                        tr("default")
+                                                    ))
+                                                } else {
+                                                    RichText::new(app.name.clone())
+                                                };
+                                                let selected = i == *cursor;
+                                                if ui
+                                                    .selectable_label(selected, label)
+                                                    .clicked()
+                                                {
+                                                    *cursor = i;
+                                                }
+                                            }
+                                        });
+                                }
+                                apps.as_slice()
+                            }
+                        };
+                        ui.add_space(10.0);
+                        let ready = !apps.is_empty();
+                        ui.add_enabled(
+                            ready,
+                            egui::Checkbox::new(always, tr("Always use this app")),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let open = egui::Button::new(
+                                RichText::new(tr("Open")).color(crate::theme::on(p.accent)),
+                            )
+                            .fill(p.accent);
+                            if ui.add_enabled(ready, open).clicked() || (enter && ready) {
+                                confirm = true;
+                            }
+                            if ui.button(tr("Cancel")).clicked() {
+                                close = true;
+                            }
+                        });
+                    }
                 }
                 if !matches!(
                     dialog,
-                    Dialog::Help | Dialog::Unsaved { .. } | Dialog::Extract { .. } | Dialog::Properties(_)
+                    Dialog::Help
+                        | Dialog::Unsaved { .. }
+                        | Dialog::Extract { .. }
+                        | Dialog::Properties(_)
+                        | Dialog::OpenWith { .. }
                 ) {
                     ui.add_space(10.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -4602,7 +4726,37 @@ impl App {
                         .map(|_| tr("Formatted %1").replace("%1", &name))
                 });
             }
-            Some(Dialog::Help)
+            Some(Dialog::OpenWith {
+                path,
+                result: Some(Ok((mime, apps))),
+                cursor,
+                always,
+            }) => {
+                let Some(app) = apps.get(cursor) else {
+                    return;
+                };
+                // Launch what was picked first; a failed default change must not keep it
+                // from opening, so the default is a separate background job.
+                let mut command = Command::new("gio");
+                command.args(["launch", &app.id]).arg(&path);
+                self.launch(
+                    command,
+                    path.file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+                if always {
+                    let (mime, id) = (mime.clone(), app.id.clone());
+                    self.job(tr("Setting the default…"), move || {
+                        crate::openwith::set_default(&mime, &id)
+                            .map(|_| tr("Default updated for %1").replace("%1", &mime))
+                    });
+                }
+            }
+            // Open With still loading, or with no apps: nothing to do.
+            Some(Dialog::OpenWith { .. })
+            | Some(Dialog::Help)
             | Some(Dialog::Unsaved { .. })
             | Some(Dialog::Extract { .. })
             | Some(Dialog::Properties(_))
@@ -4726,6 +4880,19 @@ impl App {
                         && *shown == path
                     {
                         *listing = Some(result);
+                    }
+                }
+                // Only while still waiting: a late answer must not clobber a newer result.
+                Loaded::Apps { path, result } => {
+                    if let Some(Dialog::OpenWith {
+                        path: shown,
+                        result: waiting,
+                        ..
+                    }) = &mut self.dialog
+                        && *shown == path
+                        && waiting.is_none()
+                    {
+                        *waiting = Some(result);
                     }
                 }
                 Loaded::Devices(list) => {
@@ -6640,5 +6807,88 @@ mod undo_tests {
         });
         app.confirm();
         assert!(app.redo.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod openwith_tests {
+    use super::*;
+
+    fn settle(ctx: &egui::Context, app: &mut App) {
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(10));
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.poll(ui.ctx());
+                app.draw(ui);
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn open_with_dialog_renders_its_states() {
+        let dir = std::env::temp_dir().join(format!("ferry-ow-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("note.txt");
+        std::fs::write(&path, "hi").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, dir.clone(), None);
+        settle(&ctx, &mut app);
+
+        app.apply(Action::OpenWith(path.clone()));
+        settle(&ctx, &mut app);
+        assert!(
+            matches!(&app.dialog, Some(Dialog::OpenWith { path: p, .. }) if p == &path),
+            "the dialog opened for the file"
+        );
+
+        // Inject the results: which apps the box has installed is not under test, and the
+        // real gio thread may not have answered by now (the guard keeps its answer from
+        // clobbering these).
+        fn inject(app: &mut App, result: Result<(String, Vec<crate::openwith::App>), String>) {
+            if let Some(Dialog::OpenWith { result: slot, .. }) = &mut app.dialog {
+                *slot = Some(result);
+            }
+        }
+        inject(&mut app, Ok(("text/plain".into(), vec![])));
+        settle(&ctx, &mut app);
+        let shown = match &app.dialog {
+            Some(Dialog::OpenWith {
+                result: Some(Ok((_, apps))),
+                ..
+            }) => apps.is_empty(),
+            _ => false,
+        };
+        assert!(shown, "the empty state is shown");
+
+        // A late answer for another file must not clobber the one shown.
+        app.load_tx
+            .send(Loaded::Apps {
+                path: dir.join("other.txt"),
+                result: Err("stale".into()),
+            })
+            .unwrap();
+        settle(&ctx, &mut app);
+        let kept = match &app.dialog {
+            Some(Dialog::OpenWith {
+                result: Some(Ok((_, apps))),
+                ..
+            }) => apps.is_empty(),
+            _ => false,
+        };
+        assert!(kept, "the injected result survived the stale answer");
+        inject(&mut app, Err("no gio here".into()));
+        settle(&ctx, &mut app);
+        assert!(matches!(
+            &app.dialog,
+            Some(Dialog::OpenWith {
+                result: Some(Err(_)),
+                ..
+            })
+        ));
+
+        app.dialog = None;
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

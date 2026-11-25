@@ -42,7 +42,7 @@ pub fn set_default(mime: &str, app_id: &str) -> Result<(), String> {
     }
 }
 
-/// The last `standard::content-type:` line of `gio info` for a file.
+/// The `standard::content-type:` line of `gio info` for a file.
 fn mime_of(path: &Path) -> Result<String, String> {
     let out = gio(&["info", "--attributes=standard::content-type"], path)?;
     out.lines()
@@ -94,13 +94,13 @@ fn parse_mime(text: &str) -> (Option<String>, Vec<String>, Vec<String>) {
             section = 1;
         } else if line.starts_with("Recommended applications:") {
             section = 2;
-        } else if let Some(id) = line.strip_prefix('\t').map(|s| s.trim()) {
-            if !id.is_empty() {
-                if section == 1 {
-                    registered.push(id.to_string());
-                } else if section == 2 {
-                    recommended.push(id.to_string());
-                }
+        } else if let Some(id) = line.strip_prefix('\t').map(|s| s.trim())
+            && !id.is_empty()
+        {
+            if section == 1 {
+                registered.push(id.to_string());
+            } else if section == 2 {
+                recommended.push(id.to_string());
             }
         }
     }
@@ -141,10 +141,10 @@ fn app_name_in(id: &str, locale: &str, dirs: &[PathBuf]) -> String {
         // comes first, and must not hide a later `Name[locale]=`.
         for prefix in wanted.iter() {
             for line in file.lines() {
-                if let Some(value) = line.strip_prefix(prefix).map(|s| s.trim()) {
-                    if !value.is_empty() {
-                        return value.to_string();
-                    }
+                if let Some(value) = line.strip_prefix(prefix).map(|s| s.trim())
+                    && !value.is_empty()
+                {
+                    return value.to_string();
                 }
             }
         }
@@ -188,16 +188,19 @@ mod tests {
         assert_eq!(default.as_deref(), Some("nvim.desktop"));
         assert_eq!(
             registered,
-            ["openwith-test-a.desktop", "nvim.desktop", "omawrite.desktop"]
+            [
+                "openwith-test-a.desktop",
+                "nvim.desktop",
+                "omawrite.desktop"
+            ]
         );
         assert_eq!(recommended, ["nvim.desktop", "omawrite.desktop"]);
     }
 
     #[test]
     fn parse_mime_with_no_apps() {
-        let (default, registered, recommended) = parse_mime(
-            "No default applications for \u{201c}application/x-doesnotexist\u{201d}\n",
-        );
+        let (default, registered, recommended) =
+            parse_mime("No default applications for \u{201c}application/x-doesnotexist\u{201d}\n");
         assert_eq!(default, None);
         assert!(registered.is_empty() && recommended.is_empty());
     }
@@ -226,8 +229,7 @@ mod tests {
         );
         assert!(recommended2.is_empty());
         assert_eq!(candidates(&registered2, &recommended2), registered2);
-        let (_, none, also_none) =
-            parse_mime("No default applications for \u{201c}x/y\u{201d}\n");
+        let (_, none, also_none) = parse_mime("No default applications for \u{201c}x/y\u{201d}\n");
         assert!(none.is_empty() && also_none.is_empty());
     }
 
