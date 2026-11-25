@@ -4,6 +4,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::i18n::tr;
+
 /// One app that claims the file's type.
 pub struct App {
     pub id: String,
@@ -42,14 +44,15 @@ pub fn set_default(mime: &str, app_id: &str) -> Result<(), String> {
     }
 }
 
-/// The `standard::content-type:` line of `gio info` for a file.
+/// The `standard::content-type:` line of `gio info` for a file; the attribute
+/// lines come out indented.
 fn mime_of(path: &Path) -> Result<String, String> {
     let out = gio(&["info", "--attributes=standard::content-type"], path)?;
     out.lines()
-        .find_map(|l| l.strip_prefix("standard::content-type: "))
+        .find_map(|l| l.trim_start().strip_prefix("standard::content-type: "))
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "no content type".to_string())
+        .ok_or_else(|| tr("Couldn't read the file's type").to_string())
 }
 
 /// `gio mime <type>`: the default app and the registered/recommended lists.

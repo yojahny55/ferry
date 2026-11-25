@@ -144,6 +144,7 @@
   "Open With": "Abrir con",
   "Reading the apps…": "Leyendo las aplicaciones…",
   "No apps are registered for this type.": "No hay aplicaciones registradas para este tipo.",
+  "Couldn't read the file's type": "No se pudo leer el tipo del archivo",
   "Always use this app": "Usar siempre esta aplicación",
   "default": "predeterminada",
   "Setting the default…": "Estableciendo la predeterminada…",
