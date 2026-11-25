@@ -6,6 +6,7 @@ mod devices;
 mod dnd;
 mod editor;
 mod files;
+mod openwith;
 mod highlight;
 mod i18n;
 mod markdown;
