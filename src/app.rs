@@ -393,8 +393,9 @@ pub struct Pane {
     /// Which of those columns' rows are folders, as their reads found them: the rows and
     /// `is_folder` look here rather than asking the disk every frame.
     column_dirs: HashSet<PathBuf>,
-    /// A once-a-second look at the folder is already running.
-    checking: bool,
+    /// The folder a once-a-second look is already running on. A path, not a flag: the answer
+    /// clears it even when the pane has moved to another folder in the meantime.
+    checking: Option<PathBuf>,
     /// What the folder looked like at the last load, as a cheap fingerprint of its names;
     /// the once-a-second look compares against it to notice changes the mtime missed.
     sig: Option<(u64, u64)>,
@@ -432,7 +433,7 @@ impl Pane {
             jump: (String::new(), 0.0),
             load_gen: 0,
             loading: None,
-            checking: false,
+            checking: None,
             columns_cache: HashMap::new(),
             column_dirs: HashSet::new(),
             sig: None,
@@ -6388,6 +6389,11 @@ impl App {
                     free,
                     sig,
                 } => {
+                    for pane in self.tabs.iter_mut().chain(self.split.as_mut()) {
+                        if pane.checking.as_ref() == Some(&path) {
+                            pane.checking = None;
+                        }
+                    }
                     // Route by path, like a finished load: the check belongs to the pane
                     // showing that folder, and only if it is not loading one right now.
                     let mut id = None;
@@ -6408,13 +6414,11 @@ impl App {
                         let changed = match id {
                             PaneId::Tab(i) => {
                                 let pane = &mut self.tabs[i];
-                                pane.checking = false;
                                 pane.free = free;
                                 mtime != pane.dir_mtime
                             }
                             PaneId::Split => {
                                 let pane = self.split.as_mut().expect("the split pane exists");
-                                pane.checking = false;
                                 pane.free = free;
                                 mtime != pane.dir_mtime
                             }
@@ -6489,8 +6493,8 @@ impl App {
             let watch = |pane: &mut Pane| {
                 // A GVfs pane is not watched: the mtime and getdents fingerprint mean
                 // nothing for a URI, and `gio` would be asked every second.
-                if pane.uri.is_none() && !pane.checking && pane.loading.is_none() {
-                    pane.checking = true;
+                if pane.uri.is_none() && pane.checking.is_none() && pane.loading.is_none() {
+                    pane.checking = Some(pane.cwd.clone());
                     let (tx, ctx, path) = (self.load_tx.clone(), ctx.clone(), pane.cwd.clone());
                     std::thread::spawn(move || {
                         let (mtime, free) = (mtime(&path), files::free_space(&path));
@@ -6498,7 +6502,11 @@ impl App {
                         // bump a folder's mtime, and a rename can leave the count untouched.
                         // One getdents pass, no stat per entry — this runs every second.
                         // With monitoring off only the free space is wanted; skip the listing.
-                        let read = monitor.then(|| std::fs::read_dir(&path).ok()).flatten();
+                        // A network mount is left to the mtime: listing it every second
+                        // would cost a round trip each time.
+                        let read = (monitor && !files::is_network(&path))
+                            .then(|| std::fs::read_dir(&path).ok())
+                            .flatten();
                         let sig = read.map(|read| {
                             fold(
                                 read.filter_map(Result::ok)
@@ -8838,6 +8846,30 @@ mod monitor_tests {
         );
         assert!(app.selected.contains(&dir.join("keep")));
 
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_check_that_answers_after_the_pane_moved_on_still_clears() {
+        let dir = std::env::temp_dir().join(format!("ferry-monitor-moved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("inner")).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, dir.join("inner"), None);
+        assert!(until(&ctx, &mut app, 0.0, |app| app.loading.is_none()));
+        // A look at the old folder is in flight while the pane already shows another one.
+        app.tabs[0].cwd = dir.clone();
+        app.tabs[0].checking = Some(dir.join("inner"));
+        app.load_tx
+            .send(Loaded::Check {
+                path: dir.join("inner"),
+                mtime: None,
+                free: None,
+                sig: None,
+            })
+            .unwrap();
+        timed_frame(&ctx, &mut app, 0.5);
+        assert_eq!(app.tabs[0].checking, None, "the pane gets watched again");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

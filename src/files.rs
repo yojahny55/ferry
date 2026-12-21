@@ -422,6 +422,29 @@ pub fn free_space(path: &Path) -> Option<u64> {
         .then(|| s.f_bavail as u64 * s.f_frsize as u64)
 }
 
+/// Whether `path` sits on a network or FUSE filesystem (NFS, SMB/CIFS, sshfs, rclone, 9p…),
+/// where listing a folder costs a round trip. Unknown answers count as local.
+pub fn is_network(path: &Path) -> bool {
+    // The kernel's superblock magic numbers (linux/magic.h); FUSE covers sshfs and rclone.
+    const NETWORK: [i64; 9] = [
+        0x6969,               // NFS
+        0x517B,               // SMB
+        0xFF534D42u32 as i64, // CIFS
+        0xFE534D42u32 as i64, // SMB2
+        0x65735546,           // FUSE
+        0x01021997,           // 9p
+        0x00C36400,           // Ceph
+        0x5346414F,           // AFS
+        0x73757245,           // Coda
+    ];
+    let Ok(c) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut s: libc::statfs = unsafe { std::mem::zeroed() };
+    (unsafe { libc::statfs(c.as_ptr(), &mut s) } == 0)
+        && NETWORK.contains(&(s.f_type as i64 & 0xFFFF_FFFF))
+}
+
 pub fn human_size(bytes: u64) -> String {
     const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
     let mut value = bytes as f64;
@@ -668,6 +691,17 @@ pub fn glyph(entry: &Entry) -> char {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn local_folders_are_not_network() {
+        assert!(!is_network(&std::env::temp_dir()));
+        assert!(!is_network(Path::new("/definitely/not/here")));
+        // The document portal is a FUSE mount on any desktop session that has one.
+        let doc = PathBuf::from(format!("/run/user/{}/doc", unsafe { libc::getuid() }));
+        if doc.is_dir() {
+            assert!(is_network(&doc));
+        }
+    }
     use super::*;
 
     fn temp() -> PathBuf {
