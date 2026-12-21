@@ -255,8 +255,9 @@ The actions are `up`, `back`, `forward`, `home`, `open`, `properties`, `rename`,
 `esc`, `backspace`, `del`, `tab`, `plus` and `minus`. The `?` help overlay always shows the
 chords as they are actually bound.
 
-Ctrl+Q, Ctrl+L, Ctrl+F, Ctrl+Shift+F, Ctrl+T / Ctrl+W / Ctrl+Tab and Ctrl+Z / Ctrl+Shift+Z
-stay hard-wired so they always work.
+Two actions can swap keys; a key given to two actions keeps the first and warns. Ctrl+Q,
+Ctrl+L, Ctrl+F / Ctrl+I, Ctrl+Shift+F, Ctrl+T / Ctrl+W / Ctrl+Tab, Ctrl+Z / Ctrl+Shift+Z and
+Ctrl+C / Ctrl+X stay hard-wired so they always work, and can't be given to an action.
 
 ## Files Ferry reads and writes
 

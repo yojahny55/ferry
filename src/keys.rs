@@ -5,6 +5,8 @@
 //! / Ctrl+Tab tabs, Ctrl+Z / Ctrl+Shift+Z undo) stay hard-coded in `App::keys` and are
 //! deliberately absent here — they must work no matter what keys.toml says.
 
+use crate::i18n::tr;
+
 /// The key part of a chord, limited to the variants the app uses.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum KeyId {
@@ -209,12 +211,13 @@ impl Chord {
                 "alt" | "opt" | "option" => alt = true,
                 _ => {
                     if key.is_some() {
-                        return Err(format!("two keys in chord `{text}`"));
+                        return Err(tr("two keys in chord `%1`").replace("%1", text));
                     }
-                    key = Some(
-                        KeyId::parse(&part)
-                            .ok_or_else(|| format!("unknown key `{part}` in chord `{text}`"))?,
-                    );
+                    key = Some(KeyId::parse(&part).ok_or_else(|| {
+                        tr("unknown key `%1` in chord `%2`")
+                            .replace("%1", &part)
+                            .replace("%2", text)
+                    })?);
                 }
             }
         }
@@ -224,13 +227,16 @@ impl Chord {
             alt,
             key,
         })
-        .ok_or_else(|| format!("chord `{text}` has no key"))
+        .ok_or_else(|| tr("chord `%1` has no key").replace("%1", text))
     }
 
     /// Whether a pressed key matches, ignoring the Mac ⌘ alias (egui sets `command`
     /// to the control key on Linux and Windows, so both mean the same here).
+    /// On most layouts `+` is typed with Shift, so a chord naming `plus` without Shift also
+    /// takes it with Shift held.
     pub fn matches(&self, key: KeyId, ctrl: bool, shift: bool, alt: bool) -> bool {
-        key == self.key && ctrl == self.ctrl && shift == self.shift && alt == self.alt
+        let shift_ok = shift == self.shift || (key == KeyId::Plus && shift && !self.shift);
+        key == self.key && ctrl == self.ctrl && shift_ok && alt == self.alt
     }
 
     /// The spelling used in the help overlay and tooltips.
@@ -414,6 +420,19 @@ pub fn defaults() -> Vec<Binding> {
     ]
 }
 
+/// Chords `App::keys` handles before the key map (filter, search, path edit, tabs) or that
+/// arrive as clipboard events: binding one would fire both, so keys.toml can't take them.
+const RESERVED: [&str; 8] = [
+    "ctrl+f",
+    "ctrl+shift+f",
+    "ctrl+i",
+    "ctrl+l",
+    "ctrl+tab",
+    "ctrl+shift+tab",
+    "ctrl+c",
+    "ctrl+x",
+];
+
 /// The action table after defaults plus keys.toml, with the warnings `apply` collected.
 pub struct KeyMap {
     pub bindings: Vec<Binding>,
@@ -444,12 +463,15 @@ impl KeyMap {
     }
 
     /// Applies a keys.toml file: `"<action>" = "<chord>"` lines under an optional
-    /// `[keys]` header, `#` comments and blank lines skipped; anything else warns.
-    /// An unknown action or a chord already bound warns and keeps the first binding.
+    /// `[keys]` header, `#` comments (whole-line or trailing) and blank lines skipped;
+    /// anything else warns. The file is taken as a whole, so two actions can swap chords; a
+    /// chord that still ends up on two actions keeps the earlier line and warns.
     pub fn apply_toml(&mut self, text: &str) {
         let has_sections = text.lines().any(|l| l.trim().starts_with('['));
         let mut in_keys = false;
+        let mut wanted: Vec<Wanted> = Vec::new();
         for (n, line) in text.lines().enumerate() {
+            let number = n + 1;
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -458,46 +480,118 @@ impl KeyMap {
                 in_keys = line == "[keys]";
                 continue;
             }
-            if !has_sections || in_keys {
-                self.apply_line(line, n + 1);
-            } else {
-                self.warnings
-                    .push(format!("line {}: skipped `{line}` (outside [keys])", n + 1));
+            if has_sections && !in_keys {
+                self.warn(
+                    number,
+                    tr("skipped `%1` (outside [keys])").replace("%1", line),
+                );
+                continue;
+            }
+            if let Some(entry) = self.parse_line(line, number) {
+                wanted.push(entry);
+            }
+        }
+        let defaults: Vec<Chord> = self.bindings.iter().map(|b| b.chord).collect();
+        for w in &wanted {
+            if let Some(b) = self.bindings.iter_mut().find(|b| b.id == w.id) {
+                b.chord = w.chord;
+            }
+        }
+        // Undo the latest override that still clashes until none does. Each pass drops one,
+        // so this ends; a default coming back may clash again, hence the loop.
+        loop {
+            let clash = wanted.iter().rposition(|w| {
+                self.chord_of(w.id) == Some(w.chord)
+                    && self
+                        .bindings
+                        .iter()
+                        .any(|b| b.id != w.id && b.chord == w.chord)
+            });
+            let Some(i) = clash else { break };
+            let w = wanted.remove(i);
+            let other = self
+                .bindings
+                .iter()
+                .find(|b| b.id != w.id && b.chord == w.chord)
+                .map_or("", |b| b.id);
+            self.warn(
+                w.number,
+                tr("`%1` is already `%2`")
+                    .replace("%1", &w.value)
+                    .replace("%2", other),
+            );
+            if let Some((b, d)) = self
+                .bindings
+                .iter_mut()
+                .zip(&defaults)
+                .find(|(b, _)| b.id == w.id)
+            {
+                b.chord = *d;
             }
         }
     }
 
-    fn apply_line(&mut self, line: &str, number: usize) {
+    fn chord_of(&self, id: &str) -> Option<Chord> {
+        self.bindings.iter().find(|b| b.id == id).map(|b| b.chord)
+    }
+
+    fn warn(&mut self, number: usize, message: String) {
+        self.warnings.push(
+            tr("line %1: %2")
+                .replace("%1", &number.to_string())
+                .replace("%2", &message),
+        );
+    }
+
+    /// One `"action" = "chord"` line, or None after warning why it can't be used.
+    fn parse_line(&mut self, line: &str, number: usize) -> Option<Wanted> {
         let Some((action, value)) = line.split_once('=') else {
-            self.warnings.push(format!(
-                "line {number}: `{line}` is not `\"action\" = \"chord\"`"
-            ));
-            return;
+            self.warn(
+                number,
+                tr("`%1` is not `\"action\" = \"chord\"`").replace("%1", line),
+            );
+            return None;
         };
         let action = action.trim().trim_matches('"').trim_matches('\'');
-        let value = value.trim().trim_matches('"').trim_matches('\'');
-        if self.bindings.iter().all(|b| b.id != action) {
-            self.warnings
-                .push(format!("line {number}: unknown action `{action}`"));
-            return;
-        }
-        let parsed = Chord::parse(value);
-        let Ok(chord) = parsed else {
-            let message = parsed.unwrap_err();
-            self.warnings.push(format!("line {number}: {message}"));
-            return;
+        let value = value.trim();
+        // A quoted value ends at its closing quote; anything after it (a # comment) is ignored.
+        let value = match value.chars().next() {
+            Some(q @ ('"' | '\'')) => value[1..].split(q).next().unwrap_or(""),
+            _ => value.split('#').next().unwrap_or("").trim(),
         };
-        if let Some(existing) = self.bindings.iter().find(|b| b.chord == chord) {
-            self.warnings.push(format!(
-                "line {number}: `{value}` is already `{}`",
-                existing.id
-            ));
-            return;
+        let Some(id) = self.bindings.iter().map(|b| b.id).find(|id| *id == action) else {
+            self.warn(number, tr("unknown action `%1`").replace("%1", action));
+            return None;
+        };
+        let chord = match Chord::parse(value) {
+            Ok(chord) => chord,
+            Err(message) => {
+                self.warn(number, message);
+                return None;
+            }
+        };
+        if RESERVED.iter().any(|r| Chord::parse(r) == Ok(chord)) {
+            self.warn(
+                number,
+                tr("`%1` is kept for a built-in shortcut").replace("%1", value),
+            );
+            return None;
         }
-        if let Some(binding) = self.bindings.iter_mut().find(|b| b.id == action) {
-            binding.chord = chord;
-        }
+        Some(Wanted {
+            number,
+            id,
+            chord,
+            value: value.to_owned(),
+        })
     }
+}
+
+/// One usable keys.toml line.
+struct Wanted {
+    number: usize,
+    id: &'static str,
+    chord: Chord,
+    value: String,
 }
 
 #[cfg(test)]
@@ -579,9 +673,55 @@ mod tests {
         assert_eq!(map.chord("up"), Some(chord("ctrl+u")));
         assert_eq!(map.chord("open"), Some(chord("ctrl+o")));
         assert_eq!(map.warnings.len(), 3);
+        // Clashes are settled after every line is read, so their warnings come last.
         assert!(map.warnings[0].contains("unknown action `nope`"));
-        assert!(map.warnings[1].contains("already `up`"));
-        assert!(map.warnings[2].contains("line 6"));
+        assert!(map.warnings[1].contains("line 6"));
+        assert!(map.warnings[2].contains("line 5") && map.warnings[2].contains("already `up`"));
+        // The clashing line left "back" on its default.
+        assert_eq!(map.chord("back"), KeyMap::new().chord("back"));
+    }
+
+    #[test]
+    fn toml_swaps_and_takes_trailing_comments() {
+        let mut map = KeyMap::new();
+        let (back, forward) = (map.chord("back").unwrap(), map.chord("forward").unwrap());
+        map.apply_toml(&format!(
+            "\"back\" = \"{}\"  # swapped\n\"forward\" = '{}'\n\"open\" = ctrl+o # bare\n",
+            forward.to_display(),
+            back.to_display()
+        ));
+        assert!(map.warnings.is_empty(), "{:?}", map.warnings);
+        assert_eq!(map.chord("back"), Some(forward));
+        assert_eq!(map.chord("forward"), Some(back));
+        assert_eq!(map.chord("open"), Some(chord("ctrl+o")));
+    }
+
+    #[test]
+    fn toml_refuses_built_in_shortcuts() {
+        let mut map = KeyMap::new();
+        let up = map.chord("up");
+        map.apply_toml("\"up\" = \"ctrl+f\"\n");
+        assert_eq!(map.chord("up"), up);
+        assert!(map.warnings[0].contains("built-in"), "{:?}", map.warnings);
+    }
+
+    #[test]
+    fn defaults_avoid_built_in_shortcuts() {
+        for b in KeyMap::new().bindings {
+            assert!(
+                !RESERVED.iter().any(|r| Chord::parse(r) == Ok(b.chord)),
+                "{}",
+                b.id
+            );
+        }
+    }
+
+    #[test]
+    fn plus_matches_with_or_without_shift() {
+        let c = chord("ctrl+plus");
+        assert!(c.matches(KeyId::Plus, true, false, false));
+        assert!(c.matches(KeyId::Plus, true, true, false));
+        assert!(!chord("ctrl+minus").matches(KeyId::Minus, true, true, false));
     }
 
     #[test]

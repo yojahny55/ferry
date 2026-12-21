@@ -358,5 +358,14 @@
     "other": "%n líneas de tu archivo de atajos fueron ignoradas"
   },
   "Read-only network view": "Vista de red de solo lectura",
-  "Couldn't make it the default app": "No se pudo hacer la aplicación predeterminada"
+  "Couldn't make it the default app": "No se pudo hacer la aplicación predeterminada",
+  "two keys in chord `%1`": "dos teclas en el atajo `%1`",
+  "unknown key `%1` in chord `%2`": "tecla desconocida `%1` en el atajo `%2`",
+  "chord `%1` has no key": "el atajo `%1` no tiene tecla",
+  "skipped `%1` (outside [keys])": "se omitió `%1` (fuera de [keys])",
+  "`%1` is already `%2`": "`%1` ya es `%2`",
+  "line %1: %2": "línea %1: %2",
+  "`%1` is not `\"action\" = \"chord\"`": "`%1` no es `\"acción\" = \"atajo\"`",
+  "unknown action `%1`": "acción desconocida `%1`",
+  "`%1` is kept for a built-in shortcut": "`%1` está reservado para un atajo integrado"
 }
