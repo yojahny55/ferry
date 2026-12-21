@@ -241,6 +241,10 @@ struct Dragged {
     folders: Vec<PathBuf>,
 }
 
+/// What a column's background read brings back per item: name, whether it is a folder, and
+/// when it last changed.
+type ColumnEntry = (String, bool, Option<SystemTime>);
+
 /// Which pane a folder read belongs to: a tab by index, or the split's right pane.
 #[derive(Clone, Copy, PartialEq)]
 enum PaneId {
@@ -291,7 +295,7 @@ enum Loaded {
         k: usize,
         path: PathBuf,
         /// Each name, and whether it is a folder.
-        result: std::io::Result<Vec<(String, bool)>>,
+        result: std::io::Result<Vec<ColumnEntry>>,
     },
     /// The once-a-second look at whether the shown folder changed. `sig` is the same cheap
     /// fingerprint `Pane::sig` keeps, read in the same breath as the mtime; `None` when the
@@ -399,6 +403,8 @@ pub struct Pane {
     /// Which of those columns' rows are folders, as their reads found them: the rows and
     /// `is_folder` look here rather than asking the disk every frame.
     column_dirs: HashSet<PathBuf>,
+    /// When those columns' files last changed, which their previews are looked up by.
+    column_times: HashMap<PathBuf, SystemTime>,
     /// The folder a once-a-second look is already running on. A path, not a flag: the answer
     /// clears it even when the pane has moved to another folder in the meantime.
     checking: Option<PathBuf>,
@@ -442,6 +448,7 @@ impl Pane {
             checking: None,
             columns_cache: HashMap::new(),
             column_dirs: HashSet::new(),
+            column_times: HashMap::new(),
             sig: None,
             monitor_at: 0.0,
         }
@@ -1061,6 +1068,7 @@ impl App {
         if target.cwd != path {
             target.columns_cache.clear();
             target.column_dirs.clear();
+            target.column_times.clear();
         }
         // Kept columns are read again too, or a file moved out of one would still show there.
         let columns: Vec<(usize, PathBuf)> = target
@@ -1532,8 +1540,8 @@ impl App {
                 files::sort(&mut entries, SortKey::Name, true);
                 entries
                     .iter()
-                    .map(|e| (e.name.clone(), e.is_dir))
-                    .collect::<Vec<(String, bool)>>()
+                    .map(|e| (e.name.clone(), e.is_dir, e.modified))
+                    .collect::<Vec<ColumnEntry>>()
             });
             let _ = tx.send(Loaded::Column {
                 pane,
@@ -1551,7 +1559,7 @@ impl App {
         id: PaneId,
         k: usize,
         path: PathBuf,
-        result: std::io::Result<Vec<(String, bool)>>,
+        result: std::io::Result<Vec<ColumnEntry>>,
     ) {
         let alive = match id {
             PaneId::Tab(i) => i < self.tabs.len(),
@@ -1576,6 +1584,13 @@ impl App {
                 self.column_dirs.retain(|d| d.parent() != Some(&path));
                 self.column_dirs
                     .extend(entries.iter().filter(|e| e.1).map(|e| path.join(&e.0)));
+                self.column_times.retain(|f, _| f.parent() != Some(&path));
+                self.column_times.extend(
+                    entries
+                        .iter()
+                        .filter(|e| !e.1)
+                        .filter_map(|e| Some((path.join(&e.0), e.2?))),
+                );
                 let names: Vec<String> = entries.into_iter().map(|e| e.0).collect();
                 // What left the folder can't stay selected.
                 let present: HashSet<PathBuf> = names.iter().map(|n| path.join(n)).collect();
@@ -4829,10 +4844,18 @@ impl App {
     fn columns_view(&mut self, ui: &mut Ui, p: &Palette) {
         let width = (220.0 * self.zoom_list).round();
         let depth = (self.columns_cache.keys().max().copied().unwrap_or(0) + 1).max(1);
-        let total = depth as f32 * width;
         let available = ui.available_width();
+        let file = self
+            .column_file()
+            .filter(|(path, _)| self.thumbs.supports(path));
+        // The preview takes the space the columns leave, within reason.
+        let columns = depth as f32 * (width + 2.0);
+        let preview = (available - columns).clamp(width * 1.5, width * 3.0);
+        let total = columns + if file.is_some() { preview } else { 0.0 };
         let mut area = egui::ScrollArea::horizontal()
             .id_salt("columns-strip")
+            // What a selection opens appears at the right end; follow it there.
+            .stick_to_right(true)
             .max_height(ui.available_height());
         if total > available {
             area = area.max_width(available);
@@ -4845,8 +4868,79 @@ impl App {
                         self.column_panel(ui, k, p);
                     });
                 }
+                if let Some((path, modified)) = file {
+                    self.column_preview(ui, &path, modified, preview, p);
+                }
             });
         });
+    }
+
+    /// The one selected file, in whichever column, and when it last changed.
+    fn column_file(&self) -> Option<(PathBuf, Option<SystemTime>)> {
+        let path = self.selected.iter().next()?;
+        if self.selected.len() != 1 || self.is_folder(path) || gvfs::is_uri(path) {
+            return None;
+        }
+        let modified = match self.entries.iter().find(|e| e.path == *path) {
+            Some(e) => e.modified,
+            None => self.column_times.get(path).copied(),
+        };
+        Some((path.clone(), modified))
+    }
+
+    /// The selected file's picture beside the last column, with its name below.
+    fn column_preview(
+        &mut self,
+        ui: &mut Ui,
+        path: &Path,
+        modified: Option<SystemTime>,
+        width: f32,
+        p: &Palette,
+    ) {
+        let (rect, resp) =
+            ui.allocate_exact_size(vec2(width, ui.available_height()), Sense::click());
+        ui.painter().rect_filled(
+            rect.shrink(1.0),
+            CornerRadius::same(self.theme.radius().min(4)),
+            self.glass(p.bg),
+        );
+        let inner = rect.shrink(16.0);
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let name = text_galley(
+            ui,
+            &name,
+            13.0 * self.zoom_list,
+            p.fg,
+            inner.width(),
+            2,
+            true,
+        );
+        let slot = inner.with_max_y(inner.bottom() - name.size().y - 12.0);
+        let pixels = slot.width().max(slot.height()) * ui.ctx().pixels_per_point();
+        let at = match self.thumbs.get(path, modified, pixels) {
+            Some(texture) => {
+                let size = texture.size_vec2();
+                let scale = (slot.width() / size.x).min(slot.height() / size.y);
+                let at = Rect::from_center_size(slot.center(), size * scale);
+                paint_preview(ui.painter(), texture.id(), at, 1.0);
+                at
+            }
+            None => {
+                ui.painter().text(
+                    slot.center(),
+                    Align2::CENTER_CENTER,
+                    "\u{f03e}",
+                    FontId::proportional(48.0),
+                    p.dim,
+                );
+                slot
+            }
+        };
+        ui.painter()
+            .galley(egui::pos2(inner.center().x, at.bottom() + 12.0), name, p.fg);
+        if resp.double_clicked() {
+            self.pending.push(Action::Open);
+        }
     }
 
     /// One column of the columns view: its folder's entries as compact rows. Rows carry their
@@ -7974,6 +8068,29 @@ mod columns_tests {
         app.refresh();
         settle(&ctx, &mut app);
         assert!(app.columns_cache.is_empty() && app.selected.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_preview_follows_the_one_selected_file() {
+        let dir = std::env::temp_dir().join(format!("ferry-colprev-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        tree(&dir);
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, dir.clone(), None);
+        app.mode = ViewMode::Columns;
+        settle(&ctx, &mut app);
+        app.click(0, Modifiers::NONE);
+        settle(&ctx, &mut app);
+        assert_eq!(app.column_file(), None, "a folder has no preview");
+        // The time must be the file's own: the shared thumbnail cache is keyed by it.
+        let time = |f: &str| std::fs::metadata(dir.join(f)).unwrap().modified().ok();
+        app.click_col(1, 1, Modifiers::NONE);
+        assert_eq!(app.column_file(), Some((dir.join("a/one"), time("a/one"))));
+        app.click(1, Modifiers::NONE);
+        assert_eq!(app.column_file(), Some((dir.join("file"), time("file"))));
+        app.apply(Action::SelectAll);
+        assert_eq!(app.column_file(), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
