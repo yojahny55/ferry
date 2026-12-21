@@ -6059,7 +6059,7 @@ impl App {
                 };
                 let name = device.name.clone();
                 self.job(tr("Unlocking %1…").replace("%1", &name), move || {
-                    devices::unlock(&block, &pass).map(|_| tr("Unlocked %1").replace("%1", &name))
+                    devices::unlock(&block, pass).map(|_| tr("Unlocked %1").replace("%1", &name))
                 });
             }
             Some(Dialog::AskWrite {

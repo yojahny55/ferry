@@ -375,10 +375,35 @@ pub fn lock(block: &str) -> Result<(), String> {
 }
 
 /// Unlocks a LUKS container with `pass`. udisksctl takes the passphrase only from the
-/// controlling terminal or a keyfile — never stdin — so it travels in a 0600 temp file
-/// that lives no longer than the call itself.
-pub fn unlock(block: &str, pass: &str) -> Result<String, String> {
-    let file = std::env::temp_dir().join(format!(
+/// controlling terminal or a keyfile — never stdin — so it travels in a 0600 file in the
+/// user's private runtime folder, removed however the call ends. The passphrase is wiped
+/// from memory afterwards.
+pub fn unlock(block: &str, mut pass: String) -> Result<String, String> {
+    let out = with_keyfile(&pass, |path| {
+        udisks(&["unlock", "-b", block, "--key-file", &path.to_string_lossy()])
+    });
+    // Zeros are valid UTF-8, so the String stays sound while its bytes are overwritten.
+    // SAFETY: the buffer is only overwritten with zero bytes.
+    unsafe { pass.as_mut_vec().fill(0) };
+    out
+}
+
+/// Runs `f` with `secret` in a fresh 0600 file that is removed when it returns, fails, or
+/// panics. XDG_RUNTIME_DIR is user-only memory; /tmp is the fallback.
+fn with_keyfile<T>(secret: &str, f: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    struct Remove(PathBuf);
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|d| d.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    let file = dir.join(format!(
         ".ferry-unlock-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
@@ -386,23 +411,19 @@ pub fn unlock(block: &str, pass: &str) -> Result<String, String> {
             .map(|d| d.as_nanos())
             .unwrap_or(0)
     ));
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&file)
-            .map_err(|e| tr("Could not prepare the unlock: %1").replace("%1", &e.to_string()))?;
-        f.write_all(pass.as_bytes())
-            .map_err(|e| tr("Could not prepare the unlock: %1").replace("%1", &e.to_string()))?;
-    }
-    let path = file.to_string_lossy().into_owned();
-    let out = udisks(&["unlock", "-b", block, "--key-file", &path]);
-    let _ = std::fs::remove_file(&file);
-    out
+    let failed =
+        |e: std::io::Error| tr("Could not prepare the unlock: %1").replace("%1", &e.to_string());
+    // create_new: never write the secret into a file someone else put there first.
+    let mut handle = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&file)
+        .map_err(failed)?;
+    let guard = Remove(file);
+    handle.write_all(secret.as_bytes()).map_err(failed)?;
+    drop(handle);
+    f(&guard.0)
 }
 
 /// Unmounts, then powers the drive off (or detaches a disk image), so it can be unplugged.
@@ -482,6 +503,24 @@ pub fn format(block: &str, fstype: &str, label: &str) -> Result<PathBuf, String>
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_keyfile_is_private_and_removed_whatever_happens() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut seen = None;
+        let out: Result<(), String> = with_keyfile("hunter2", |path| {
+            let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "hunter2");
+            seen = Some(path.to_path_buf());
+            Err("udisksctl failed".into())
+        });
+        assert!(out.is_err());
+        assert!(
+            !seen.unwrap().exists(),
+            "removed even though the call failed"
+        );
+    }
     use super::*;
 
     const LSBLK: &str = r#"{"blockdevices": [
