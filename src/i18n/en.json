@@ -62,5 +62,9 @@
   "%n items inside": {
     "one": "%n item inside",
     "other": "%n items inside"
+  },
+  "%n action files skipped": {
+    "one": "%n action file skipped",
+    "other": "%n action files skipped"
   }
 }

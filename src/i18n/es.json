@@ -316,5 +316,10 @@
   "Make Executable": "Hacer ejecutable",
   "Make Not Executable": "Quitar permiso de ejecución",
   "Properties": "Propiedades",
-  "Only the owner can change the permissions of %1": "Solo el propietario puede cambiar los permisos de %1"
+  "Only the owner can change the permissions of %1": "Solo el propietario puede cambiar los permisos de %1",
+  "Action '%1' finished": "La acción '%1' terminó",
+  "%n action files skipped": {
+    "one": "%n archivo de acción omitido",
+    "other": "%n archivos de acción omitidos"
+  }
 }

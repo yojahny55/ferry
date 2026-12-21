@@ -16,6 +16,9 @@ All notable changes to Ferry are documented here. The format follows
 - Bulk rename (F2 with several files selected, or "Bulk rename…" in a file's menu): find and
   replace in many names at once, with a literal or regex mode, a live preview, and one undo for
   the whole batch.
+- Custom actions: a `*.action` file in `~/.config/ferry/actions/` adds an entry to the
+  right-click menu that runs your shell command on the selection, with `%f`, `%F` and `%d`
+  placeholders for paths.
 
 ### Changed
 

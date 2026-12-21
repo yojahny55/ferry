@@ -13,6 +13,7 @@ use eframe::egui::{
     text::LayoutJob, vec2,
 };
 
+use crate::actions;
 use crate::devices::{self, Device};
 use crate::files::{self, Entry, Kind, SortKey};
 use crate::i18n::{self, tr, trn};
@@ -167,6 +168,11 @@ enum Action {
     CloseEditor,
     /// Save the editor; `true` overwrites changes made on disk since it was opened.
     SaveEditor(bool),
+    /// Run a user-defined action (an index into the scanned action list) on these paths.
+    RunCustom {
+        index: usize,
+        paths: Vec<PathBuf>,
+    },
 }
 
 /// What is being dragged out of the folder view; `folders` is known from the listing, so the
@@ -530,6 +536,14 @@ pub struct App {
     search_tx: Sender<search::Update>,
     search_rx: Receiver<search::Update>,
     after_save: Option<AfterSave>,
+    /// User-defined context-menu actions, rescanned each time a menu opens.
+    actions: Vec<actions::ActionDef>,
+    /// Where the `*.action` files live; tests point it at a temp directory.
+    actions_dir: PathBuf,
+    /// When the action files were last rescanned, rate-limited like the folder monitor.
+    actions_scanned_at: f64,
+    /// Whether the skipped-action-files warning has already been shown.
+    actions_warned: bool,
     /// Set once quitting has been confirmed, so the close request goes through.
     allow_close: bool,
 }
@@ -618,6 +632,10 @@ impl App {
             search_tx,
             search_rx,
             after_save: None,
+            actions: Vec::new(),
+            actions_dir: actions::dir(),
+            actions_scanned_at: f64::MIN,
+            actions_warned: false,
             allow_close: false,
         };
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
@@ -2996,6 +3014,31 @@ impl App {
                     Err(message) => self.error(message),
                 }
             }
+            Action::RunCustom { index, paths } => {
+                let Some(def) = self.actions.get(index) else {
+                    return;
+                };
+                let name = def.name.clone();
+                let command = actions::expand(def, &paths);
+                self.job(name.clone(), move || {
+                    let out = Command::new("sh")
+                        .arg("-c")
+                        .arg(&command)
+                        .output()
+                        .map_err(|e| format!("{name}: {e}"))?;
+                    if out.status.success() {
+                        return Ok(tr("Action '%1' finished").replace("%1", &name));
+                    }
+                    // The last thing the action printed is usually the useful part; keep it short.
+                    let detail = String::from_utf8_lossy(&out.stderr)
+                        .lines()
+                        .rev()
+                        .find(|l| !l.trim().is_empty())
+                        .map(|l| l.trim().chars().take(160).collect::<String>())
+                        .unwrap_or_else(|| out.status.to_string());
+                    Err(format!("{name}: {detail}"))
+                });
+            }
             Action::AskCompress => {
                 let paths = self.targets();
                 if !paths.is_empty() {
@@ -4554,7 +4597,57 @@ impl App {
         resp.context_menu(|ui| self.item_menu(ui));
     }
 
+    /// Rescans the action files while a menu is open, at most every two seconds like the
+    /// folder monitor, so edits to the definitions show up without a restart. Broken files
+    /// are counted and warned about once.
+    fn scan_actions(&mut self, now: f64) {
+        if now - self.actions_scanned_at < 2.0 {
+            return;
+        }
+        self.actions_scanned_at = now;
+        let (skipped, defs) = actions::list(&self.actions_dir);
+        self.actions = defs.into_iter().map(|(_, def)| def).collect();
+        if skipped > 0 && !self.actions_warned {
+            self.actions_warned = true;
+            self.error(trn("%n action files skipped", skipped));
+        }
+    }
+
+    /// The user-defined actions that apply to what was right-clicked, after every built-in
+    /// entry: files when at least one target is a file, folders when all targets are folders,
+    /// either always. `paths` is the selection in the list, or the folder on empty background.
+    fn custom_action_entries(&mut self, ui: &mut Ui, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        let all_folders = paths.iter().all(|p| self.is_folder(p));
+        let fits: Vec<usize> = self
+            .actions
+            .iter()
+            .enumerate()
+            .filter(|(_, def)| match def.target {
+                actions::Target::Any => true,
+                actions::Target::File => !all_folders,
+                actions::Target::Folder => all_folders,
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if fits.is_empty() {
+            return;
+        }
+        ui.separator();
+        for index in fits {
+            if ui.button(&self.actions[index].name).clicked() {
+                self.pending.push(Action::RunCustom {
+                    index,
+                    paths: paths.to_vec(),
+                });
+            }
+        }
+    }
+
     fn item_menu(&mut self, ui: &mut Ui) {
+        self.scan_actions(ui.ctx().input(|i| i.time));
         let single = self.targets().len() == 1;
         let is_dir = single && self.is_folder(&self.targets()[0]);
         for (label, keys, action, enabled) in [
@@ -4674,9 +4767,11 @@ impl App {
                 self.launch(command, tr("Terminal"));
             }
         }
+        self.custom_action_entries(ui, &targets);
     }
 
     fn folder_menu(&mut self, ui: &mut Ui) {
+        self.scan_actions(ui.ctx().input(|i| i.time));
         let can_paste = self.clip.is_some();
         for (label, keys, action, enabled) in [
             (
@@ -4732,6 +4827,8 @@ impl App {
                 self.pending.push(action);
             }
         }
+        let cwd = self.cwd.clone();
+        self.custom_action_entries(ui, std::slice::from_ref(&cwd));
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
@@ -7987,5 +8084,84 @@ mod bulk_tests {
         }
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod custom_action_tests {
+    use super::*;
+
+    fn settle(ctx: &egui::Context, app: &mut App) {
+        for _ in 0..30 {
+            std::thread::sleep(Duration::from_millis(10));
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.poll(ui.ctx());
+                app.draw(ui);
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn custom_actions_run_and_report_success_and_failure() {
+        let root = std::env::temp_dir().join(format!("ferry-actions-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let work = root.join("work");
+        let acts = root.join("actions");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&acts).unwrap();
+        let file = work.join("report.txt");
+        std::fs::write(&file, "hi").unwrap();
+        std::fs::write(
+            acts.join("stamp.action"),
+            r#"{"name": "Stamp", "target": "file", "command": "touch %f.stamp"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            acts.join("fail.action"),
+            r#"{"name": "Fail", "target": "any", "command": "echo oops >&2; exit 3"}"#,
+        )
+        .unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, work.clone(), None);
+        // The injected actions dir is the whole test seam: nothing touches the real config.
+        app.actions_dir = acts.clone();
+        settle(&ctx, &mut app);
+        app.scan_actions(0.0);
+        assert_eq!(app.actions.len(), 2);
+        // Definitions are sorted by name, so find the indices rather than assume them.
+        let stamp = app.actions.iter().position(|d| d.name == "Stamp").unwrap();
+        let fail = app.actions.iter().position(|d| d.name == "Fail").unwrap();
+
+        app.apply(Action::RunCustom {
+            index: stamp,
+            paths: vec![file.clone()],
+        });
+        settle(&ctx, &mut app);
+        assert!(work.join("report.txt.stamp").exists());
+        assert!(
+            app.status
+                .as_ref()
+                .is_some_and(|(msg, bad)| !*bad && msg.contains("Stamp")),
+            "{:?}",
+            app.status
+        );
+
+        // A failing command reports its last stderr line, flagged as an error.
+        app.apply(Action::RunCustom {
+            index: fail,
+            paths: vec![file.clone()],
+        });
+        settle(&ctx, &mut app);
+        assert!(
+            app.status
+                .as_ref()
+                .is_some_and(|(msg, bad)| *bad && msg.contains("oops")),
+            "{:?}",
+            app.status
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

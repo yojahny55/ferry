@@ -70,6 +70,9 @@ background so a sleeping NAS never freezes the window, and the app starts instan
 - **Properties** (Alt+Enter): size, size on disk, folder contents, dates, owner, permissions
   you can change, and checksums to verify a download. *Make Executable* is one click away in
   the file menu.
+- **Custom actions**: drop a JSON file in `~/.config/ferry/actions/` and it joins the
+  right-click menu, running any shell command on the selection. See
+  [Custom actions](#custom-actions).
 - **Safe file operations**: paste never overwrites (`name (1).ext`), Delete moves to the trash,
   and only Shift+Delete deletes, after asking.
 - **Never blocks on slow disks**: folder loading and change checks run in the background, so an
@@ -93,6 +96,22 @@ background, blurred by Hyprland. The Appearance menu sets the opacity by hand to
 <img src="docs/screenshots/details.png" alt="Ferry's details view with name, size and modified columns">
 
 </details>
+
+### Custom actions
+
+Drop a `*.action` file into `~/.config/ferry/actions/` and its name appears in the
+right-click menu, after the built-in entries:
+
+```json
+{ "name": "Send a notification", "target": "any", "command": "notify-send Ferry %F" }
+```
+
+- `target` is `file`, `folder` or `any`: what the entry applies to, judged by what you
+  right-clicked.
+- `command` runs through `sh -c` with `%f` (the first path), `%F` (all selected paths,
+  shell-quoted) and `%d` (the first path's folder).
+- The folder is rescanned every time a menu opens, so edits show up without a restart;
+  a malformed file is skipped with a warning instead of breaking the rest.
 
 ## Install
 
@@ -214,6 +233,7 @@ Press `?` in the app for this list.
 | `~/.config/gtk-3.0/bookmarks` | Bookmarks, shared with GTK apps (read and written; other entries are kept as they are) |
 | `~/.cache/thumbnails/` | Shared preview cache, per the freedesktop spec (read and written) |
 | `~/.config/ferry/settings.json` | View, zoom, sorting, hidden files, folder monitoring (`"monitor": false` turns it off), size and transparency when set by hand (written) |
+| `~/.config/ferry/actions/*.action` | Custom right-click menu actions (read) |
 | `/proc/mounts`, `/etc/fstab` | Mounted drives and network shares (read) |
 
 Ferry never changes Omarchy's or Hyprland's configuration.
