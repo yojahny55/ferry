@@ -1040,9 +1040,12 @@ impl App {
             PaneId::Tab(i) => &mut self.tabs[i],
             PaneId::Split => self.split.as_mut().expect("the split pane exists"),
         };
-        // The new folder replaces the old one's chain; the columns view starts over.
-        target.columns_cache.clear();
-        target.column_dirs.clear();
+        // A new folder replaces the old one's chain and the columns view starts over; a reload
+        // of the same folder (a refresh, a change seen by the monitor) keeps the open columns.
+        if target.cwd != path {
+            target.columns_cache.clear();
+            target.column_dirs.clear();
+        }
         let (sort, ascending) = (target.sort, target.ascending);
         // The borrow ends here: the pane is stamped through a fresh lookup.
         match pane {
@@ -1322,13 +1325,18 @@ impl App {
         }
         self.cursor = Some(i);
         // In the columns view, selecting a folder in the first column opens its contents
-        // beside it, like Dolphin.
-        if self.mode == ViewMode::Columns
-            && let Some(e) = self.cursor_entry()
-            && e.is_dir
-        {
-            let path = e.path.clone();
-            self.load_column(1, &path);
+        // beside it, like Dolphin; selecting anything else closes the columns that hung off
+        // the old selection.
+        if self.mode == ViewMode::Columns {
+            let dir = self
+                .cursor_entry()
+                .filter(|e| e.is_dir)
+                .map(|e| e.path.clone());
+            self.columns_cache
+                .retain(|c, (p, _)| *c == 1 && dir.as_ref() == Some(p));
+            if let Some(path) = dir {
+                self.load_column(1, &path);
+            }
         }
     }
 
@@ -1428,12 +1436,6 @@ impl App {
         }
     }
 
-    /// Which folder column `path` sits in, for keeping the selection when a folder changes.
-    fn col_of(&self, path: &Path) -> Option<usize> {
-        (0..=self.columns_cache.keys().max().copied().unwrap_or(0))
-            .find(|&k| self.col_path(k).is_some_and(|p| p == path))
-    }
-
     fn select_col(&mut self, k: usize, i: usize, mods: Modifiers) {
         match k {
             0 => self.click(i, mods),
@@ -1461,10 +1463,13 @@ impl App {
         };
         let dir = path.join(&names[i]);
         // Each pane keeps its own selection; clicking a column moves it there and drops the
-        // columns that hung off the old one.
-        self.columns_cache.retain(|c, _| *c <= k);
+        // columns that hung off the old one (the next one stays when it already shows this).
+        self.columns_cache
+            .retain(|c, (p, _)| *c <= k || (*c == k + 1 && *p == dir));
         self.selected = HashSet::from([dir.clone()]);
-        self.load_column(k + 1, &dir);
+        if self.column_dirs.contains(&dir) {
+            self.load_column(k + 1, &dir);
+        }
     }
 
     /// Reads the folder column `k` shows, on its own thread like every folder read.
@@ -1540,31 +1545,40 @@ impl App {
         self.active_pane = was_pane;
     }
 
-    /// ↓/↑ in the columns view: walks the chain of selected folders, one column at a time.
+    /// Where the selection sits in the columns view: the deepest column showing a selected
+    /// item, and that item's visible row there.
+    fn col_selection(&self) -> Option<(usize, usize)> {
+        let deepest = self.columns_cache.keys().max().copied().unwrap_or(0);
+        (0..=deepest).rev().find_map(|k| {
+            let base = self.col_path(k)?;
+            let row = self
+                .col_view(k)
+                .iter()
+                .enumerate()
+                .map(|(row, _)| row)
+                .find(|&row| {
+                    self.col_name(k, row)
+                        .is_some_and(|name| self.selected.contains(&base.join(name)))
+                })?;
+            Some((k, row))
+        })
+    }
+
+    /// ↓/↑ in the columns view: the next or previous row in the selection's own column.
     fn step_column(&mut self, delta: isize, mods: Modifiers) {
         // Nothing selected yet (fresh Ctrl+3, or a Ctrl+click that deselected the last row):
         // start from the first row of the first column, like ↓ does in the list views.
-        let Some(first) = self.selected.iter().next().cloned().or_else(|| {
-            self.col_view(0)
-                .first()
-                .map(|&i| self.entries[i].path.clone())
-        }) else {
+        let Some((k, row)) = self.col_selection() else {
+            if !self.col_view(0).is_empty() {
+                self.select_col(0, 0, mods);
+            }
             return;
         };
-        let at_col = self.col_of(&first).unwrap_or(0);
-        let deepest = at_col as isize;
-        let k = (at_col as isize + delta).clamp(0, deepest) as usize;
-        // The row that holds the folder walked through, or the column's first row.
-        let Some(name) = first.file_name() else {
-            return;
-        };
-        let name = name.to_string_lossy().into_owned();
-        let at = self
-            .col_view(k)
-            .iter()
-            .position(|&i| self.col_name(k, i) == Some(name.as_str()))
-            .unwrap_or(0);
-        self.select_col(k, at, mods);
+        let last = self.col_view(k).len().saturating_sub(1) as isize;
+        let to = (row as isize + delta).clamp(0, last) as usize;
+        if to != row {
+            self.select_col(k, to, mods);
+        }
         self.scroll_to_cursor = true;
     }
 
@@ -1582,37 +1596,41 @@ impl App {
         }
     }
 
-    /// → in the columns view: enters the selected folder, as pressing it would.
+    /// → in the columns view: steps into the selected folder's column, onto its first row,
+    /// as in Dolphin. A file, or a folder whose column hasn't loaded yet, stays put.
     fn enter_column(&mut self) {
-        if self.cursor_entry().is_some_and(|e| e.is_dir) {
-            self.pending.push(Action::Open);
+        let Some((k, row)) = self.col_selection() else {
+            return;
+        };
+        let Some(path) = self
+            .col_path(k)
+            .zip(self.col_name(k, row))
+            .map(|(base, name)| base.join(name))
+        else {
+            return;
+        };
+        if self.col_path(k + 1) == Some(&path) && !self.col_view(k + 1).is_empty() {
+            self.select_col(k + 1, 0, Modifiers::NONE);
         }
     }
 
-    /// ← in the columns view: drops the deepest column and keeps the folder it showed selected
-    /// in the one before, as in Dolphin.
+    /// ← in the columns view: back to the folder whose column holds the selection, in the
+    /// column before; that column stays open, as in Dolphin.
     fn leave_column(&mut self) {
-        let deepest = self.columns_cache.keys().max().copied().unwrap_or(0);
-        // The dropped column's selection is the folder to keep; a file keeps its parent's chain.
-        let path = self
-            .columns_cache
-            .get(&deepest)
-            .and_then(|(path, names)| {
-                self.selected
-                    .iter()
-                    .find(|p| {
-                        p.parent() == Some(path.as_path())
-                            && p.file_name()
-                                .is_some_and(|n| names.contains(&n.to_string_lossy().into_owned()))
-                    })
-                    .cloned()
-            })
-            .or_else(|| self.selected.iter().next().cloned());
-        self.columns_cache.retain(|c, _| *c < deepest);
-        let Some(path) = path else { return };
-        self.selected = HashSet::from([path.clone()]);
-        if let Some(i) = self.index_of(&path) {
-            self.cursor = Some(i);
+        let Some((k, _)) = self.col_selection().filter(|(k, _)| *k > 0) else {
+            return;
+        };
+        let Some(name) = self
+            .col_path(k)
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+        else {
+            return;
+        };
+        if let Some(row) = (0..self.col_view(k - 1).len())
+            .find(|&row| self.col_name(k - 1, row) == Some(name.as_str()))
+        {
+            self.select_col(k - 1, row, Modifiers::NONE);
         }
     }
 
@@ -7545,8 +7563,8 @@ mod columns_tests {
     }
 
     #[test]
-    fn stepping_with_nothing_selected_starts_at_the_first_row() {
-        let dir = std::env::temp_dir().join(format!("ferry-cols3-{}", std::process::id()));
+    fn arrows_move_within_a_column_and_between_columns() {
+        let dir = std::env::temp_dir().join(format!("ferry-cols-keys-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         tree(&dir);
         let ctx = egui::Context::default();
@@ -7558,32 +7576,40 @@ mod columns_tests {
             app.selected.is_empty(),
             "a fresh columns view selects nothing"
         );
+        let press = |app: &mut App, key: Key| {
+            app.key(key, Modifiers::NONE, 0.0);
+            settle(&ctx, app);
+            app.selected
+                .iter()
+                .map(|p| p.strip_prefix(&dir).unwrap().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
 
-        // ↓ starts from the first row ("a", a folder) instead of doing nothing,
-        // and selecting it opens its column like a click would.
-        app.step_column(1, Modifiers::NONE);
-        settle(&ctx, &mut app);
-        let selected: Vec<String> = app
-            .selected
-            .iter()
-            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(selected, vec!["a".to_owned()]);
-        assert!(app.columns_cache.contains_key(&1));
-
-        // ↓ again walks into the loaded column.
-        app.step_column(1, Modifiers::NONE);
-        settle(&ctx, &mut app);
-        let selected: Vec<String> = app
-            .selected
-            .iter()
-            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(selected, vec!["b".to_owned()]);
+        // ↓ starts at the first row ("a", a folder), which opens its column beside it.
+        assert_eq!(press(&mut app, Key::ArrowDown), ["a"]);
+        assert_eq!(app.col_path(1), Some(&dir.join("a")));
+        // ↓ again stays in the first column: the next row is "file", and a's column closes.
+        assert_eq!(press(&mut app, Key::ArrowDown), ["file"]);
+        assert_eq!(app.col_path(1), None);
+        // ↓ at the last row stays there; ↑ goes back up.
+        assert_eq!(press(&mut app, Key::ArrowDown), ["file"]);
+        assert_eq!(press(&mut app, Key::ArrowUp), ["a"]);
+        // → on a file does nothing; → on a folder steps into its column's first row.
+        assert_eq!(press(&mut app, Key::ArrowRight), ["a/b"]);
+        assert_eq!(
+            app.cwd, dir,
+            "→ moves between columns, it doesn't leave the view"
+        );
+        // ↓ moves within the second column.
+        assert_eq!(press(&mut app, Key::ArrowDown), ["a/one"]);
+        // ← goes back to the folder in the column before, keeping its column open.
+        assert_eq!(press(&mut app, Key::ArrowLeft), ["a"]);
+        assert_eq!(app.col_path(1), Some(&dir.join("a")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn a_changed_folder_drops_the_deeper_columns() {
+    fn columns_survive_a_refresh_but_not_a_new_folder() {
         let dir = std::env::temp_dir().join(format!("ferry-cols2-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         tree(&dir);
@@ -7596,7 +7622,13 @@ mod columns_tests {
         settle(&ctx, &mut app);
         assert!(app.columns_cache.contains_key(&1));
 
+        // A refresh (or the monitor seeing a new file) keeps the open columns...
         app.refresh();
+        settle(&ctx, &mut app);
+        assert_eq!(app.col_path(1), Some(&dir.join("a")));
+
+        // ...while going to another folder starts the chain over.
+        app.go(dir.join("a"), None, true);
         settle(&ctx, &mut app);
         assert!(app.columns_cache.is_empty());
         assert_eq!(app.col_path(1), None);

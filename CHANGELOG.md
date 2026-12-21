@@ -9,8 +9,8 @@ All notable changes to Ferry are documented here. The format follows
 ### Added
 
 - A columns (Miller) view: Ctrl+3 or the toolbar toggle shows the folder and its subfolders side
-  by side, each opening as you select it. ↓/↑ walk the chain of folders, → opens, ← closes the
-  deepest one; Ctrl+L starts from the deepest column.
+  by side, each opening as you select it. ↓/↑ move within a column, → steps into the selected
+  folder's column, ← back to the column before; Ctrl+L starts from the deepest column.
 - "Open With…" in a file's menu: pick which installed app opens it, with the current default
   marked, and an "Always use this app" box to make the pick the system default.
 - Bulk rename (F2 with several files selected, or "Bulk rename…" in a file's menu): find and
