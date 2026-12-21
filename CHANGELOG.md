@@ -29,6 +29,9 @@ All notable changes to Ferry are documented here. The format follows
   with something mounted outside the desktop's media folders (the system on LUKS, LVM or btrfs
   included) are refused, and the drive is written by its serial-number name, so swapping sticks
   while the dialog is open can't send the image to the wrong one.
+- Dragging files onto a folder moves them there, in every view and between split halves and
+  columns; hold Ctrl to copy. The folder that would take them lights up, and the label by the
+  pointer says what letting go will do. Nothing is overwritten, and Ctrl+Z undoes it.
 - Drops from other apps: dragging files, text or links onto the file list accepts them — files
   are copied in without ever overwriting, text opens the new-file dialog filled with it, and
   links are saved as shortcut files (the address is written down, never fetched). The list is

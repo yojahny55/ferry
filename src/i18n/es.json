@@ -143,6 +143,8 @@
   "Add to Bookmarks": "Añadir a marcadores",
   "Remove from Bookmarks": "Quitar de marcadores",
   "Already in Bookmarks": "Ya está en marcadores",
+  "Move %1 to %2": "Mover %1 a %2",
+  "Copy %1 to %2": "Copiar %1 a %2",
   "Drop to bookmark": "Suelta para añadir a marcadores",
   "Drag folders here, or press +": "Arrastra carpetas aquí o pulsa +",
   "Bookmark the selected folders, or this one (Ctrl+D)": "Añadir a marcadores las carpetas seleccionadas, o esta (Ctrl+D)",

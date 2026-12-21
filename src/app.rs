@@ -180,6 +180,12 @@ enum Action {
     ToggleHidden,
     SelectAll,
     AddPlaces(Vec<PathBuf>),
+    /// Files dragged onto a folder inside the window: moved there, or copied with Ctrl held.
+    DropInto {
+        paths: Vec<PathBuf>,
+        dir: PathBuf,
+        copy: bool,
+    },
     RemovePlace(PathBuf),
     /// Open in the built-in editor even if the file's type says otherwise.
     EditText(PathBuf),
@@ -609,6 +615,9 @@ pub struct App {
     drop_rx: Option<Receiver<crate::dnd::DropEvent>>,
     /// A drag from another app is over the file list: the list is tinted with the accent.
     drag_hover: bool,
+    /// The folder that would take Ferry's own drag if it were released now, found anew while
+    /// each frame is drawn.
+    drop_to: Option<PathBuf>,
     /// Set when a drag left for another app: egui never sees that button release.
     release_pointer: bool,
     thumbs: crate::thumbs::Thumbs,
@@ -724,6 +733,7 @@ impl App {
             dnd: None,
             drop_rx: None,
             drag_hover: false,
+            drop_to: None,
             release_pointer: false,
             thumbs: crate::thumbs::Thumbs::new(ctx),
             anim: None,
@@ -1052,7 +1062,16 @@ impl App {
             target.columns_cache.clear();
             target.column_dirs.clear();
         }
+        // Kept columns are read again too, or a file moved out of one would still show there.
+        let columns: Vec<(usize, PathBuf)> = target
+            .columns_cache
+            .iter()
+            .map(|(&k, (dir, _))| (k, dir.clone()))
+            .collect();
         let (sort, ascending) = (target.sort, target.ascending);
+        for (k, dir) in columns {
+            self.read_column(pane, k, dir);
+        }
         // The borrow ends here: the pane is stamped through a fresh lookup.
         match pane {
             PaneId::Tab(i) => {
@@ -1267,7 +1286,13 @@ impl App {
             .iter()
             .map(|&i| self.entries[i].path.clone())
             .collect();
-        self.selected.retain(|p| visible.contains(p));
+        // A selection in a deeper column isn't among these rows; that column's own read drops it.
+        let deeper: HashSet<PathBuf> = match self.mode {
+            ViewMode::Columns => self.columns_cache.values().map(|c| c.0.clone()).collect(),
+            _ => HashSet::new(),
+        };
+        self.selected
+            .retain(|p| visible.contains(p) || p.parent().is_some_and(|d| deeper.contains(d)));
         if self.cursor.is_some_and(|c| c >= self.view.len()) {
             self.cursor = self.view.len().checked_sub(1);
         }
@@ -1495,8 +1520,11 @@ impl App {
         } else {
             PaneId::Tab(self.active_tab)
         };
+        self.read_column(pane, k, path.to_path_buf());
+    }
+
+    fn read_column(&self, pane: PaneId, k: usize, path: PathBuf) {
         let (tx, ctx) = (self.load_tx.clone(), self.ctx.clone());
-        let path = path.to_path_buf();
         std::thread::spawn(move || {
             // Names only, sorted folders-first like the pane's own view; the rows draw from
             // these, so the background read never has to hand full entries across threads.
@@ -1541,11 +1569,27 @@ impl App {
             ),
             PaneId::Split => (0, std::mem::replace(&mut self.active_pane, true)),
         };
-        if let Ok(entries) = result {
-            self.column_dirs
-                .extend(entries.iter().filter(|e| e.1).map(|e| path.join(&e.0)));
-            let names = entries.into_iter().map(|e| e.0).collect();
-            self.columns_cache.insert(k, (path, names));
+        let shown = self.columns_cache.get(&k).is_some_and(|(p, _)| *p == path);
+        match result {
+            // An answer for a folder the pane has since moved off must not bring it back.
+            Ok(entries) if shown || self.selected.contains(&path) => {
+                self.column_dirs.retain(|d| d.parent() != Some(&path));
+                self.column_dirs
+                    .extend(entries.iter().filter(|e| e.1).map(|e| path.join(&e.0)));
+                let names: Vec<String> = entries.into_iter().map(|e| e.0).collect();
+                // What left the folder can't stay selected.
+                let present: HashSet<PathBuf> = names.iter().map(|n| path.join(n)).collect();
+                self.selected
+                    .retain(|p| p.parent() != Some(&path) || present.contains(p));
+                self.columns_cache.insert(k, (path, names));
+            }
+            // The folder is gone (moved, deleted): its column and those after it close.
+            Err(_) if shown => {
+                self.columns_cache.retain(|&c, _| c < k);
+                self.selected
+                    .retain(|p| *p == path || !p.starts_with(&path));
+            }
+            _ => {}
         }
         self.active_tab = was_tab;
         self.active_pane = was_pane;
@@ -3163,6 +3207,15 @@ impl App {
                     .map(|&i| self.entries[i].path.clone())
                     .collect();
             }
+            Action::DropInto { paths, dir, copy } => {
+                let label = if copy {
+                    tr("Copying…")
+                } else {
+                    tr("Moving…")
+                };
+                let right = self.active_pane && self.split.is_some();
+                self.paste_job(label, paths, dir, !copy, right);
+            }
             Action::AddPlaces(paths) => {
                 let folders: Vec<PathBuf> =
                     paths.into_iter().filter(|p| !self.in_places(p)).collect();
@@ -3413,7 +3466,55 @@ impl App {
         }
     }
 
-    /// A label under the pointer naming what is being dragged.
+    /// Offers `dir`, drawn at `rect`, as the target of Ferry's own drag and highlights it when
+    /// the pointer is there. The first to claim the pointer wins, so a row is offered before
+    /// the list around it.
+    fn offer_drop(&mut self, ui: &Ui, rect: Rect, dir: &Path, p: &Palette) {
+        if self.drop_to.is_some() || !ui.rect_contains_pointer(rect) {
+            return;
+        }
+        let Some(dragged) = egui::DragAndDrop::payload::<Dragged>(ui.ctx()) else {
+            return;
+        };
+        // Not into itself, not where it already is, and network views are read-only.
+        if gvfs::is_uri(dir)
+            || dragged
+                .paths
+                .iter()
+                .any(|f| dir.starts_with(f) || gvfs::is_uri(f))
+            || dragged.paths.iter().all(|f| f.parent() == Some(dir))
+        {
+            return;
+        }
+        let r = CornerRadius::same(self.theme.radius().min(4));
+        ui.painter()
+            .rect_filled(rect, r, p.accent.gamma_multiply(0.18));
+        ui.painter().rect_stroke(
+            rect,
+            r,
+            Stroke::new(2.0, p.accent),
+            egui::StrokeKind::Inside,
+        );
+        self.drop_to = Some(dir.to_path_buf());
+    }
+
+    /// Letting go over a folder moves the dragged files there; Ctrl copies them instead.
+    fn finish_drop(&mut self, ctx: &egui::Context) {
+        let Some(dir) = self.drop_to.take() else {
+            return;
+        };
+        if ctx.input(|i| i.pointer.any_released())
+            && let Some(dragged) = egui::DragAndDrop::take_payload::<Dragged>(ctx)
+        {
+            self.pending.push(Action::DropInto {
+                paths: dragged.paths.clone(),
+                dir,
+                copy: ctx.input(|i| i.modifiers.ctrl),
+            });
+        }
+    }
+
+    /// A label under the pointer naming what is being dragged, and what letting go would do.
     fn drag_preview(&self, ctx: &egui::Context, p: &Palette) {
         let Some(dragged) = egui::DragAndDrop::payload::<Dragged>(ctx) else {
             return;
@@ -3427,6 +3528,19 @@ impl App {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default(),
             many => trn("%n items", many.len()),
+        };
+        let text = match &self.drop_to {
+            Some(dir) => {
+                let folder = dir.file_name().unwrap_or(dir.as_os_str()).to_string_lossy();
+                let what = if ctx.input(|i| i.modifiers.ctrl) {
+                    tr("Copy %1 to %2")
+                } else {
+                    tr("Move %1 to %2")
+                };
+                // The folder first: a dragged name may itself contain "%2".
+                what.replace("%2", &folder).replace("%1", &text)
+            }
+            None => text,
         };
         let painter = ctx.layer_painter(egui::LayerId::new(
             egui::Order::Tooltip,
@@ -4457,15 +4571,16 @@ impl App {
                         .size(15.0),
                 )
             });
-            return;
-        }
-        if self.mode == ViewMode::Grid {
+        } else if self.mode == ViewMode::Grid {
             self.grid_view(ui, &p)
         } else if self.mode == ViewMode::Columns {
-            self.columns_view(ui, &p)
+            // Each column takes its own drops; the space beside them belongs to no folder.
+            return self.columns_view(ui, &p);
         } else {
             self.details_view(ui, &p)
         }
+        let cwd = self.cwd.clone();
+        self.offer_drop(ui, background.rect, &cwd, &p);
     }
 
     /// The split view: two side-by-side halves, each its own pane and scroll area. The left is
@@ -4683,6 +4798,7 @@ impl App {
             FontId::proportional(13.0 * z),
             p.dim,
         );
+        self.offer_entry(ui, i, rect, p);
         self.row_input(i, resp);
     }
 
@@ -4783,6 +4899,10 @@ impl App {
                     self.column_row(ui, k, i, row, p);
                 }
             });
+        // Between and below its folders, a column takes drops into the folder it shows.
+        if let Some(dir) = self.col_path(k).cloned() {
+            self.offer_drop(ui, rect.shrink(1.0), &dir, p);
+        }
         // The child ui doesn't move this one's cursor; without this every column has zero
         // width and the next one is drawn on top of it.
         ui.advance_cursor_after_rect(rect);
@@ -4858,13 +4978,14 @@ impl App {
                 FontId::proportional(9.0 * z),
                 p.dim,
             );
+            self.offer_drop(ui, rect, &path, p);
         }
         if resp.clicked() {
             let mods = resp.ctx.input(|i| i.modifiers);
             self.select_col(k, row, mods);
             self.scroll_to_cursor = true;
         }
-        if resp.double_clicked() && is_dir {
+        if resp.double_clicked() {
             self.pending.push(Action::Open);
         }
         if resp.secondary_clicked() && !selected {
@@ -4911,6 +5032,7 @@ impl App {
         let color = (if selected { p.bright } else { p.fg }).gamma_multiply(faded);
         let name = text_galley(ui, &e.name, name_size, color, tile.x - 12.0, 2, true);
         painter.galley(rect.center_top() + vec2(0.0, 56.0 * z), name, color);
+        self.offer_entry(ui, i, rect, p);
         self.row_input(i, resp);
     }
 
@@ -5028,6 +5150,14 @@ impl App {
                 1.0
             },
         )
+    }
+
+    /// A folder's row or tile takes what is dropped on it.
+    fn offer_entry(&mut self, ui: &Ui, i: usize, rect: Rect, p: &Palette) {
+        if self.entry(i).is_dir {
+            let dir = self.entry(i).path.clone();
+            self.offer_drop(ui, rect, &dir, p);
+        }
     }
 
     fn row_input(&mut self, i: usize, resp: egui::Response) {
@@ -6235,6 +6365,18 @@ impl App {
                     (_, true) => self.active_pane = true,
                 }
                 self.refresh();
+                // A move between the halves changes both.
+                if self.split.is_some() {
+                    let other = match target {
+                        (_, true) => PaneId::Tab(was_tab),
+                        _ => PaneId::Split,
+                    };
+                    let cwd = match other {
+                        PaneId::Tab(i) => self.tabs[i].cwd.clone(),
+                        PaneId::Split => self.split.as_ref().expect("split is on").cwd.clone(),
+                    };
+                    self.load_into(other, cwd, None, false, false);
+                }
                 // The refresh only borrows the target pane: activity stays where it was.
                 self.active_tab = was_tab;
                 self.active_pane = was_pane;
@@ -6706,6 +6848,7 @@ impl App {
 
         self.drag_out(&ctx);
         self.drag_preview(&ctx, &p);
+        self.finish_drop(&ctx);
         self.dialogs(&ctx);
         for action in std::mem::take(&mut self.pending) {
             self.apply(action);
@@ -7721,6 +7864,140 @@ mod columns_tests {
         assert_eq!(app.col_path(1), None);
     }
 
+    /// Where a click selects `want`, probing down from the toolbar at `x`.
+    fn find(ctx: &egui::Context, app: &mut App, x: f32, want: &Path) -> Pos2 {
+        (60..560)
+            .step_by(4)
+            .map(|y| Pos2::new(x, y as f32))
+            .find(|&pos| {
+                // Idle frames keep two probes of one row from being a double click.
+                for _ in 0..30 {
+                    frame(ctx, app, vec![]);
+                }
+                frame(ctx, app, pointer(pos, Some(true)));
+                frame(ctx, app, pointer(pos, Some(false)));
+                app.selected.contains(want)
+            })
+            .unwrap_or_else(|| panic!("no row for {}", want.display()))
+    }
+
+    fn drag(ctx: &egui::Context, app: &mut App, from: Pos2, to: Pos2) {
+        // Long enough after the last click not to count as a double click.
+        settle(ctx, app);
+        frame(ctx, app, pointer(from, Some(true)));
+        for step in 1..=5 {
+            frame(
+                ctx,
+                app,
+                pointer(from + (to - from) * (step as f32 / 5.0), None),
+            );
+        }
+        frame(ctx, app, pointer(to, Some(false)));
+        settle(ctx, app);
+    }
+
+    #[test]
+    fn dragging_onto_a_folder_moves_there_in_every_view() {
+        for mode in [ViewMode::Details, ViewMode::Grid, ViewMode::Columns] {
+            let dir = std::env::temp_dir().join(format!(
+                "ferry-dropinto-{}-{}",
+                mode.name(),
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("a")).unwrap();
+            std::fs::write(dir.join("file"), "x").unwrap();
+            std::fs::write(dir.join("a/file"), "kept").unwrap();
+            let ctx = egui::Context::default();
+            let mut app = App::new(&ctx, dir.clone(), None);
+            app.mode = mode;
+            settle(&ctx, &mut app);
+
+            let folder = find(&ctx, &mut app, 280.0, &dir.join("a"));
+            let x = if mode == ViewMode::Grid { 390.0 } else { 280.0 };
+            let file = find(&ctx, &mut app, x, &dir.join("file"));
+            drag(&ctx, &mut app, file, folder);
+
+            assert!(!dir.join("file").exists(), "{} moved it", mode.name());
+            assert_eq!(std::fs::read_to_string(dir.join("a/file")).unwrap(), "kept");
+            assert_eq!(
+                std::fs::read_to_string(dir.join("a/file (1)")).unwrap(),
+                "x"
+            );
+            assert!(app.drop_to.is_none());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn dragging_between_columns_moves_and_both_columns_follow() {
+        let dir = std::env::temp_dir().join(format!("ferry-dropcol-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        tree(&dir);
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, dir.clone(), None);
+        app.mode = ViewMode::Columns;
+        settle(&ctx, &mut app);
+        find(&ctx, &mut app, 280.0, &dir.join("a"));
+        settle(&ctx, &mut app);
+        let one = find(&ctx, &mut app, 500.0, &dir.join("a/one"));
+
+        // Letting go where it already is does nothing; below the first column's rows it moves
+        // out into the folder that column shows.
+        drag(&ctx, &mut app, one, Pos2::new(500.0, 450.0));
+        assert!(dir.join("a/one").exists());
+        drag(&ctx, &mut app, one, Pos2::new(280.0, 450.0));
+        assert!(dir.join("one").exists() && !dir.join("a/one").exists());
+        assert_eq!(app.columns_cache[&1].1, vec!["b".to_owned()]);
+        assert!(app.entries.iter().any(|e| e.name == "one"));
+        assert!(app.selected.is_empty(), "{:?}", app.selected);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_refresh_keeps_a_deeper_selection_and_closes_a_vanished_column() {
+        let dir = std::env::temp_dir().join(format!("ferry-cols4-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        tree(&dir);
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, dir.clone(), None);
+        app.mode = ViewMode::Columns;
+        settle(&ctx, &mut app);
+        app.click(0, Modifiers::NONE);
+        settle(&ctx, &mut app);
+        app.click_col(1, 1, Modifiers::NONE);
+        app.refresh();
+        settle(&ctx, &mut app);
+        assert_eq!(app.targets(), vec![dir.join("a/one")]);
+
+        std::fs::remove_dir_all(dir.join("a")).unwrap();
+        app.refresh();
+        settle(&ctx, &mut app);
+        assert!(app.columns_cache.is_empty() && app.selected.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn double_clicking_a_file_in_a_column_opens_it() {
+        let dir = std::env::temp_dir().join(format!("ferry-colopen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Text opens in Ferry itself, so nothing is launched.
+        std::fs::write(dir.join("note.txt"), "hello").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, dir.clone(), None);
+        app.mode = ViewMode::Columns;
+        settle(&ctx, &mut app);
+        let pos = find(&ctx, &mut app, 280.0, &dir.join("note.txt"));
+        settle(&ctx, &mut app);
+        for pressed in [true, false, true, false] {
+            frame(&ctx, &mut app, pointer(pos, Some(pressed)));
+        }
+        settle(&ctx, &mut app);
+        assert!(app.editor.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_columns_view_draws_and_a_click_loads_the_next_column() {
         let dir = std::env::temp_dir().join(format!("ferry-cols3-{}", std::process::id()));
@@ -8329,6 +8606,54 @@ mod split_tests {
         let events = pointer(egui::Pos2::new(350.0, 300.0), Some(false));
         frame(&ctx, &mut app, events);
         assert!(!app.active_pane, "clicking the left half activates it");
+    }
+
+    #[test]
+    fn dragging_across_the_split_moves_and_refreshes_both_halves() {
+        let dir = std::env::temp_dir().join(format!("ferry-split-drag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        std::fs::create_dir_all(dir.join("b")).unwrap();
+        std::fs::write(dir.join("a/f.txt"), "f").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, dir.clone(), None);
+        // Without the folder monitor, only the move itself can refresh the halves.
+        app.monitor = false;
+        settle(&ctx, &mut app);
+        app.apply(Action::ToggleSplit);
+        app.apply(Action::Go(dir.join("a")));
+        settle(&ctx, &mut app);
+        app.apply(Action::SwitchPane);
+        app.apply(Action::Go(dir.join("b")));
+        settle(&ctx, &mut app);
+
+        let row = (60..560)
+            .step_by(8)
+            .map(|y| Pos2::new(300.0, y as f32))
+            .find(|&pos| {
+                for _ in 0..30 {
+                    frame(&ctx, &mut app, vec![]);
+                }
+                frame(&ctx, &mut app, pointer(pos, Some(true)));
+                frame(&ctx, &mut app, pointer(pos, Some(false)));
+                app.tabs[0].selected.contains(&dir.join("a/f.txt"))
+            })
+            .expect("found the row");
+        settle(&ctx, &mut app);
+        frame(&ctx, &mut app, pointer(row, Some(true)));
+        for x in [400.0, 600.0, 850.0] {
+            frame(&ctx, &mut app, pointer(Pos2::new(x, 400.0), None));
+        }
+        frame(
+            &ctx,
+            &mut app,
+            pointer(Pos2::new(850.0, 400.0), Some(false)),
+        );
+        settle(&ctx, &mut app);
+        assert!(dir.join("b/f.txt").exists() && !dir.join("a/f.txt").exists());
+        assert!(app.tabs[0].entries.is_empty());
+        assert_eq!(app.split.as_ref().unwrap().entries.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

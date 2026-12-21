@@ -63,6 +63,8 @@ background so a sleeping NAS never freezes the window, and the app starts instan
   FAT32, ext4, NTFS) in their menu, all through UDisks like GNOME and KDE. NFS, SMB and SSHFS
   shares from `/etc/fstab` or `/proc/mounts` go under *Network*, and are never touched until
   opened, so a sleeping NAS never stalls the sidebar.
+- **Drag files onto a folder** to move them there, or hold Ctrl to copy: in any view, between
+  columns, or across the split. The target lights up before you let go.
 - **Drag files out** into other apps (a browser, a chat, another file manager), and **drop
   files, text or links in**: dropped files are copied without overwriting, dropped text asks
   for a name and saves, dropped links are written down as shortcut files — never fetched. Both
