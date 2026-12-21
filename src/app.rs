@@ -3442,8 +3442,18 @@ impl App {
                     let mut n = 0;
                     for link in &links {
                         let target = files::unique_name(&dir, &crate::dnd::shortcut_name(link));
-                        std::fs::write(&target, format!("[InternetShortcut]\nURL={link}\n"))
+                        // create_new: a file that took the name since unique_name looked is
+                        // never replaced.
+                        let mut file = std::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&target)
                             .map_err(|e| e.to_string())?;
+                        std::io::Write::write_all(
+                            &mut file,
+                            format!("[InternetShortcut]\nURL={link}\n").as_bytes(),
+                        )
+                        .map_err(|e| e.to_string())?;
                         n += 1;
                     }
                     Ok(trn("Saved %n links", n))

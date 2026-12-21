@@ -158,7 +158,7 @@ pub fn parse_uri_list(text: &str) -> (Vec<PathBuf>, Vec<String>) {
 }
 
 /// A file name for a dragged link: the URL's last path segment, minus query and fragment.
-/// Without an extension of its own it gets `.url`, so desktops recognise it as a shortcut.
+/// It always ends in `.url`, so desktops recognise it as a shortcut, and never starts with a dot.
 /// The link is never fetched — Ferry only writes the address down.
 pub fn shortcut_name(url: &str) -> String {
     // Query and fragment go first: "photo.jpg?v=2#x" is named after "photo.jpg".
@@ -170,14 +170,14 @@ pub fn shortcut_name(url: &str) -> String {
         .rsplit('/')
         .next()
         .unwrap_or("");
+    // Never a hidden name: a link ending in "/.zshenv" must not become a file a shell runs at
+    // startup. A long one is cut on a character boundary to stay well inside NAME_MAX.
+    let base: String = base.trim_start_matches('.').chars().take(120).collect();
     if base.is_empty() {
         return "link.url".to_string();
     }
-    if base.contains('.') {
-        base.to_string()
-    } else {
-        format!("{base}.url")
-    }
+    // Always .url, even for "photo.jpg": the file holds a link, not the photo.
+    format!("{base}.url")
 }
 
 /// Percent-decodes a URI fragment: `%XX` becomes the byte it names. Anything that is not a
@@ -647,9 +647,13 @@ mod tests {
         assert_eq!(shortcut_name("https://example.org/page"), "page.url");
         assert_eq!(
             shortcut_name("https://example.org/photo.jpg?v=2#x"),
-            "photo.jpg"
+            "photo.jpg.url"
         );
-        assert_eq!(shortcut_name("https://example.org/"), "example.org");
+        assert_eq!(shortcut_name("https://example.org/"), "example.org.url");
+        // A crafted link can't plant a dotfile a shell would run.
+        assert_eq!(shortcut_name("http://e/x;id;/.zshenv"), "zshenv.url");
+        assert_eq!(shortcut_name("http://e/.."), "link.url");
+        assert!(shortcut_name(&format!("http://e/{}", "é".repeat(500))).len() < 255);
         assert_eq!(shortcut_name("ftp://host/x/"), "x.url");
     }
 
