@@ -213,7 +213,7 @@ Press `?` in the app for this list.
 | GNOME's `text-scaling-factor` (via `gsettings`) | Text size (read) |
 | `~/.config/gtk-3.0/bookmarks` | Bookmarks, shared with GTK apps (read and written; other entries are kept as they are) |
 | `~/.cache/thumbnails/` | Shared preview cache, per the freedesktop spec (read and written) |
-| `~/.config/ferry/settings.json` | View, zoom, sorting, hidden files, size and transparency when set by hand (written) |
+| `~/.config/ferry/settings.json` | View, zoom, sorting, hidden files, folder monitoring (`"monitor": false` turns it off), size and transparency when set by hand (written) |
 | `/proc/mounts`, `/etc/fstab` | Mounted drives and network shares (read) |
 
 Ferry never changes Omarchy's or Hyprland's configuration.

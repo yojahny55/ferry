@@ -14,6 +14,13 @@ All notable changes to Ferry are documented here. The format follows
 - "Open With…" in a file's menu: pick which installed app opens it, with the current default
   marked, and an "Always use this app" box to make the pick the system default.
 
+### Changed
+
+- Folders noticed when another app changes them — a file added, removed or renamed elsewhere —
+  and reload themselves, keeping the selection. The once-a-second look now compares the folder's
+  names as well as its mtime, so mounts that do not bump mtime are caught too. Set
+  `"monitor": false` in `~/.config/ferry/settings.json` to turn it off.
+
 ## [0.4.0] - 2026-11-24
 
 ### Fixed

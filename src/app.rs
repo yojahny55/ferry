@@ -194,11 +194,14 @@ enum Loaded {
         path: PathBuf,
         result: std::io::Result<Vec<String>>,
     },
-    /// The once-a-second look at whether the shown folder changed.
+    /// The once-a-second look at whether the shown folder changed. `sig` is the same cheap
+    /// fingerprint `Pane::sig` keeps, read in the same breath as the mtime; `None` when the
+    /// folder could not be listed.
     Check {
         path: PathBuf,
         mtime: Option<SystemTime>,
         free: Option<u64>,
+        sig: Option<(u64, u64)>,
     },
     /// A file read for the editor; `forced` when asked for with "Open in Text Editor".
     Text {
@@ -287,6 +290,12 @@ pub struct Pane {
     columns_cache: HashMap<usize, (PathBuf, Vec<String>)>,
     /// A once-a-second look at the folder is already running.
     checking: bool,
+    /// What the folder looked like at the last load, as a cheap fingerprint of its names;
+    /// the once-a-second look compares against it to notice changes the mtime missed.
+    sig: Option<(u64, u64)>,
+    /// When monitoring last reloaded this pane, so a folder changing in a loop reloads
+    /// at most once every two seconds.
+    monitor_at: f64,
 }
 
 impl Pane {
@@ -318,6 +327,8 @@ impl Pane {
             loading: None,
             checking: false,
             columns_cache: HashMap::new(),
+            sig: None,
+            monitor_at: 0.0,
         }
     }
 }
@@ -461,6 +472,8 @@ pub struct App {
     ui_scale: Option<f32>,
     /// Background opacity; None follows Omarchy's window opacity setting.
     opacity: Option<f32>,
+    /// Whether folders reload themselves when another app changes them.
+    monitor: bool,
     /// The size slider's value while it's being dragged.
     scale_edit: Option<f32>,
     /// The format last used to compress, offered first next time.
@@ -558,6 +571,7 @@ impl App {
             zoom_editor: 1.0,
             ui_scale: None,
             opacity: None,
+            monitor: true,
             scale_edit: None,
             compress_format: 0,
 
@@ -623,6 +637,7 @@ impl App {
             self.zoom_editor = zoom("zoom_editor", 3.0).unwrap_or(self.zoom_editor);
             self.ui_scale = v["ui_scale"].as_f64().map(|z| z.clamp(0.75, 3.0) as f32);
             self.opacity = v["opacity"].as_f64().map(|o| o.clamp(0.3, 1.0) as f32);
+            self.monitor = v["monitor"].as_bool().unwrap_or(self.monitor);
             self.tabs[0].ascending = v["ascending"].as_bool().unwrap_or(self.tabs[0].ascending);
             self.tabs[0].sort = match v["sort"].as_str() {
                 Some("size") => SortKey::Size,
@@ -654,6 +669,7 @@ impl App {
             "zoom_editor": (self.zoom_editor as f64 * 100.0).round() / 100.0,
             "ui_scale": self.ui_scale.map(|z| (z as f64 * 100.0).round() / 100.0),
             "opacity": self.opacity.map(|o| (o as f64 * 100.0).round() / 100.0),
+            "monitor": self.monitor,
             "sort": sort,
             "ascending": self.ascending,
         });
@@ -956,6 +972,7 @@ impl App {
         };
         target.dir_mtime = load.mtime;
         target.free = load.free;
+        target.sig = Some(fold(entries.iter().map(|e| e.name.as_str())));
         if load.fresh {
             self.thumbs.clear();
         }
@@ -5254,6 +5271,30 @@ impl App {
         }
     }
 
+    /// Whether the once-a-second look should reload this pane because its names changed.
+    /// Quiet hours apply: monitoring waits while a dialog is open, the editor has the folder,
+    /// search results are on screen, or a job is still running — the check still lands, so the
+    /// next comparison simply uses fresher data.
+    fn monitor_hit(&mut self, id: PaneId, sig: Option<(u64, u64)>, now: f64) -> bool {
+        let quiet = self.dialog.is_none()
+            && self.editor.is_none()
+            && self.search.is_none()
+            && self.busy == 0;
+        let Some(sig) = sig.filter(|_| self.monitor && quiet) else {
+            return false;
+        };
+        let pane = match id {
+            PaneId::Tab(i) => &mut self.tabs[i],
+            PaneId::Split => self.split.as_mut().expect("the split pane exists"),
+        };
+        if pane.sig.is_some_and(|stored| stored != sig) && now - pane.monitor_at >= 2.0 {
+            pane.monitor_at = now;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Theme, language and folder changes are polled once a second; all three are tiny reads.
     fn poll(&mut self, ctx: &egui::Context) {
         while let Ok(done) = self.rx.try_recv() {
@@ -5410,7 +5451,12 @@ impl App {
                     result,
                 } => self.text_loaded(path, forced, result),
                 Loaded::Saved { path, text, result } => self.text_saved(path, text, result),
-                Loaded::Check { path, mtime, free } => {
+                Loaded::Check {
+                    path,
+                    mtime,
+                    free,
+                    sig,
+                } => {
                     // Route by path, like a finished load: the check belongs to the pane
                     // showing that folder, and only if it is not loading one right now.
                     let mut id = None;
@@ -5442,7 +5488,10 @@ impl App {
                                 mtime != pane.dir_mtime
                             }
                         };
-                        if changed {
+                        // The mtime missed it but the names did not: reload anyway, keeping
+                        // the selection like any other refresh.
+                        let monitor = !changed && self.monitor_hit(id, sig, ctx.input(|i| i.time));
+                        if changed || monitor {
                             // `reload` takes `&mut App` and reaches the active pane through Deref,
                             // so it is called on `self` with the routing index stashed in the
                             // active slots for its duration.
@@ -5487,7 +5536,21 @@ impl App {
                     let (tx, ctx, path) = (self.load_tx.clone(), ctx.clone(), pane.cwd.clone());
                     std::thread::spawn(move || {
                         let (mtime, free) = (mtime(&path), files::free_space(&path));
-                        let _ = tx.send(Loaded::Check { path, mtime, free });
+                        // The names fold runs here too, not just the mtime: some mounts do not
+                        // bump a folder's mtime, and a rename can leave the count untouched.
+                        // One getdents pass, no stat per entry — this runs every second.
+                        let sig = std::fs::read_dir(&path).ok().map(|read| {
+                            fold(
+                                read.filter_map(Result::ok)
+                                    .map(|e| e.file_name().to_string_lossy().into_owned()),
+                            )
+                        });
+                        let _ = tx.send(Loaded::Check {
+                            path,
+                            mtime,
+                            free,
+                            sig,
+                        });
                         ctx.request_repaint();
                     });
                 }
@@ -6122,6 +6185,23 @@ fn language_file() -> PathBuf {
 
 fn mtime(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// A cheap fingerprint of a folder's contents: the entry count and a sum of per-name FNV-1a
+/// hashes. Names only, because the once-a-second look lists the folder without stat-ing each
+/// entry, and the two sides must agree on what a fingerprint is. Summing makes it independent
+/// of order, so the sorted listing and a raw `read_dir` give the same answer.
+fn fold(names: impl Iterator<Item = impl AsRef<str>>) -> (u64, u64) {
+    let (mut sum, mut count) = (0u64, 0u64);
+    for name in names {
+        count += 1;
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for b in name.as_ref().as_bytes() {
+            h = (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        sum = sum.wrapping_add(h);
+    }
+    (sum, count)
 }
 
 fn shellexpand_home(text: &str) -> String {
@@ -7559,6 +7639,108 @@ mod openwith_tests {
         ));
 
         app.dialog = None;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod monitor_tests {
+    use super::*;
+    use egui::{Pos2, RawInput};
+
+    /// A frame at a known time: the once-a-second poll and the monitor's rate limit both run
+    /// on the clock egui is given, and tests drive it by hand.
+    fn timed_frame(ctx: &egui::Context, app: &mut App, time: f64) {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 600.0))),
+            time: Some(time),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            app.poll(ui.ctx());
+            app.draw(ui);
+        });
+        // There is no GPU here to hand font textures to.
+        out.textures_delta.clear();
+    }
+
+    /// Frames, advancing the clock, until `done` holds; false when it never does.
+    fn until(
+        ctx: &egui::Context,
+        app: &mut App,
+        mut time: f64,
+        done: impl Fn(&App) -> bool,
+    ) -> bool {
+        for _ in 0..400 {
+            time += 0.05;
+            timed_frame(ctx, app, time);
+            if done(app) {
+                return true;
+            }
+            // The check and the reload both run on background threads.
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    #[test]
+    fn fold_counts_and_follows_the_names() {
+        let a = fold(["a", "bb", "c"].into_iter());
+        assert_eq!(a.1, 3);
+        // Order-free: the sorted listing and a raw read_dir must agree.
+        assert_eq!(a, fold(["c", "bb", "a"].into_iter()));
+        // One name changed, or one more entry: the fingerprint moves.
+        assert_ne!(a, fold(["a", "bb", "d"].into_iter()));
+        assert_ne!(a, fold(["a", "bb", "c", "c"].into_iter()));
+    }
+
+    #[test]
+    fn a_folder_changed_elsewhere_reloads_and_keeps_the_selection() {
+        let dir = std::env::temp_dir().join(format!("ferry-monitor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("gone"), "x").unwrap();
+        std::fs::write(dir.join("keep"), "y").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, dir.clone(), None);
+        assert!(until(&ctx, &mut app, 0.0, |app| app.entries.len() == 2));
+        app.select_path(&dir.join("keep"));
+
+        // Another app deletes a file. The mtime check is told it already saw the change, so
+        // only the names fold can catch it.
+        std::fs::remove_file(dir.join("gone")).unwrap();
+        app.tabs[0].dir_mtime = mtime(&dir);
+
+        assert!(
+            until(&ctx, &mut app, 2.5, |app| app.entries.len() == 1),
+            "the folder reloaded itself"
+        );
+        assert!(app.selected.contains(&dir.join("keep")));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn monitoring_stays_off_when_the_setting_says_so() {
+        let dir = std::env::temp_dir().join(format!("ferry-monitor-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("gone"), "x").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, dir.clone(), None);
+        app.monitor = false;
+        assert!(until(&ctx, &mut app, 0.0, |app| app.entries.len() == 1));
+
+        std::fs::remove_file(dir.join("gone")).unwrap();
+        app.tabs[0].dir_mtime = mtime(&dir);
+
+        // Well past when monitoring would have reloaded: the folder stays as it was.
+        assert!(until(&ctx, &mut app, 5.0, |app| app.entries.len() == 1));
+        for _ in 0..40 {
+            timed_frame(&ctx, &mut app, 7.0);
+        }
+        assert_eq!(app.entries.len(), 1, "monitoring is off");
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
