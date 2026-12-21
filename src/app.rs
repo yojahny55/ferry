@@ -1519,7 +1519,13 @@ impl App {
 
     /// ↓/↑ in the columns view: walks the chain of selected folders, one column at a time.
     fn step_column(&mut self, delta: isize, mods: Modifiers) {
-        let Some(first) = self.selected.iter().next().cloned() else {
+        // Nothing selected yet (fresh Ctrl+3, or a Ctrl+click that deselected the last row):
+        // start from the first row of the first column, like ↓ does in the list views.
+        let Some(first) = self.selected.iter().next().cloned().or_else(|| {
+            self.col_view(0)
+                .first()
+                .map(|&i| self.entries[i].path.clone())
+        }) else {
             return;
         };
         let at_col = self.col_of(&first).unwrap_or(0);
@@ -7465,6 +7471,44 @@ mod columns_tests {
             Some(dir.join("a/b").as_path())
         );
         assert!(app.deepest_col(3) == Some(&dir.join("a/b")));
+    }
+
+    #[test]
+    fn stepping_with_nothing_selected_starts_at_the_first_row() {
+        let dir = std::env::temp_dir().join(format!("ferry-cols3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        tree(&dir);
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, dir.clone(), None);
+        settle(&ctx, &mut app);
+        app.mode = ViewMode::Columns;
+        settle(&ctx, &mut app);
+        assert!(
+            app.selected.is_empty(),
+            "a fresh columns view selects nothing"
+        );
+
+        // ↓ starts from the first row ("a", a folder) instead of doing nothing,
+        // and selecting it opens its column like a click would.
+        app.step_column(1, Modifiers::NONE);
+        settle(&ctx, &mut app);
+        let selected: Vec<String> = app
+            .selected
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(selected, vec!["a".to_owned()]);
+        assert!(app.columns_cache.contains_key(&1));
+
+        // ↓ again walks into the loaded column.
+        app.step_column(1, Modifiers::NONE);
+        settle(&ctx, &mut app);
+        let selected: Vec<String> = app
+            .selected
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(selected, vec!["b".to_owned()]);
     }
 
     #[test]
