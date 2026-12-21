@@ -5897,7 +5897,9 @@ impl App {
                         }
                     }
                     Err(error) => {
-                        // Only reachable if the disk changed between preview and confirm.
+                        // Enter on a preview that already shows why it can't go ahead: keep
+                        // the dialog open with its message. (A file that appears after the
+                        // preview is caught by bulk_apply, which never replaces anything.)
                         self.dialog = Some(Dialog::BulkRename {
                             targets,
                             pattern,

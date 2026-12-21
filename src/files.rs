@@ -313,18 +313,55 @@ pub fn bulk_plan(
     Ok(plan)
 }
 
+/// Renames `from` to `to` only if nothing is at `to`, in one step (Linux's
+/// `renameat2(RENAME_NOREPLACE)`), so a file that appears in the meantime is never replaced.
+/// Filesystems that don't support it fall back to checking first, which is as good as it gets
+/// there.
+pub fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = |p: &Path| {
+        std::ffi::CString::new(p.as_os_str().as_bytes())
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))
+    };
+    let (cf, ct) = (c(from)?, c(to)?);
+    // SAFETY: both are valid NUL-terminated paths that live across the call.
+    let r = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            cf.as_ptr(),
+            libc::AT_FDCWD,
+            ct.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if r == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() != Some(libc::EINVAL) {
+        return Err(err);
+    }
+    if to.symlink_metadata().is_ok() {
+        return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+    }
+    fs::rename(from, to)
+}
+
 /// Renames each planned pair, reverting the ones already done when one fails, so a batch is never
 /// left half-renamed. Pairs whose name does not change are skipped; returns what was renamed.
 /// A pair waits while another pair still sits on its destination, so chains (a takes b's name
 /// while b moves on) work; a pure cycle (a swap) goes through temp names, since nothing can move
 /// until something moves.
 pub fn bulk_apply(plan: Vec<(PathBuf, PathBuf)>) -> Result<Vec<(PathBuf, PathBuf)>, String> {
-    fn revert(steps: &[(PathBuf, PathBuf)]) {
+    // Every move refuses to land on something: a file that appeared after the preview makes the
+    // batch fail and roll back instead of being replaced.
+    let rename = |from: &Path, to: &Path| rename_no_replace(from, to);
+    let revert = |steps: &[(PathBuf, PathBuf)]| {
         // Best effort, in reverse: the failure that started the revert is the one reported.
         for (old, new) in steps.iter().rev() {
-            let _ = fs::rename(new, old);
+            let _ = rename(new, old);
         }
-    }
+    };
     let mut pending: Vec<(PathBuf, PathBuf)> = plan.into_iter().filter(|(a, b)| a != b).collect();
     // Every rename actually performed, in order — reversing these undoes the batch exactly.
     let mut steps: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -336,7 +373,7 @@ pub fn bulk_apply(plan: Vec<(PathBuf, PathBuf)>) -> Result<Vec<(PathBuf, PathBuf
         match ready {
             Some(i) => {
                 let (from, to) = pending.remove(i);
-                if let Err(e) = fs::rename(&from, &to) {
+                if let Err(e) = rename(&from, &to) {
                     revert(&steps);
                     return Err(e.to_string());
                 }
@@ -357,7 +394,7 @@ pub fn bulk_apply(plan: Vec<(PathBuf, PathBuf)>) -> Result<Vec<(PathBuf, PathBuf
                         temp = dir.join(format!(".ferry-rename-{}-{}", std::process::id(), serial));
                     }
                     serial += 1;
-                    if let Err(e) = fs::rename(from, &temp) {
+                    if let Err(e) = rename(from, &temp) {
                         revert(&steps);
                         return Err(e.to_string());
                     }
@@ -365,7 +402,7 @@ pub fn bulk_apply(plan: Vec<(PathBuf, PathBuf)>) -> Result<Vec<(PathBuf, PathBuf
                     temps.push(temp);
                 }
                 for ((from, to), temp) in pending.drain(..).zip(temps) {
-                    if let Err(e) = fs::rename(&temp, &to) {
+                    if let Err(e) = rename(&temp, &to) {
                         revert(&steps);
                         return Err(e.to_string());
                     }
@@ -815,6 +852,19 @@ mod tests {
         let plan = vec![(dir.join("b2"), dir.join("b3")), (locked, c)];
         assert!(bulk_apply(plan).is_err());
         assert!(dir.join("b2").exists() && !dir.join("b3").exists());
+    }
+
+    #[test]
+    fn bulk_apply_never_replaces_a_file_that_appeared_after_the_plan() {
+        let dir = temp();
+        fs::write(dir.join("c"), "C").unwrap();
+        fs::write(dir.join("e"), "E").unwrap();
+        let plan = bulk_plan(&[dir.join("c"), dir.join("e")], "c", "d", false).unwrap();
+        // Something else creates "d" while the preview is open.
+        fs::write(dir.join("d"), "precious").unwrap();
+        assert!(bulk_apply(plan).is_err());
+        assert_eq!(fs::read_to_string(dir.join("d")).unwrap(), "precious");
+        assert_eq!(fs::read_to_string(dir.join("c")).unwrap(), "C");
     }
 
     #[test]
