@@ -31,6 +31,15 @@ enum Dialog {
         text: String,
         error: Option<String>,
     },
+    /// Renaming many files at once: find/replace on their names, with a live preview.
+    BulkRename {
+        targets: Vec<PathBuf>,
+        pattern: String,
+        replacement: String,
+        regex: bool,
+        /// The plan for the current fields, computed on every change: shown as a preview.
+        plan: Result<Vec<(PathBuf, PathBuf)>, String>,
+    },
     NewFolder {
         text: String,
         error: Option<String>,
@@ -94,6 +103,8 @@ enum Action {
     Trash,
     AskDelete,
     AskRename,
+    /// Rename many files at once with find/replace; carries the selected paths.
+    AskBulkRename(Vec<PathBuf>),
     AskNewFolder,
     AskNewFile,
     /// Search below the shown folder.
@@ -274,6 +285,8 @@ pub struct Pane {
     zoom_grid: f32,
     filter: String,
     focus_filter: bool,
+    /// Set when the bulk-rename dialog opens, so its first field takes focus next frame.
+    focus_bulk: bool,
     path_edit: Option<String>,
     selected: HashSet<PathBuf>,
     cursor: Option<usize>,
@@ -316,6 +329,7 @@ impl Pane {
             zoom_grid: 1.0,
             filter: String::new(),
             focus_filter: false,
+            focus_bulk: false,
             path_edit: None,
             selected: HashSet::new(),
             cursor: None,
@@ -441,8 +455,8 @@ enum Op {
         to: Vec<PathBuf>,
     },
     Rename {
-        from: PathBuf,
-        to: PathBuf,
+        from: Vec<PathBuf>,
+        to: Vec<PathBuf>,
     },
     CreateFolder(PathBuf),
     CreateFile(PathBuf),
@@ -1512,19 +1526,22 @@ impl App {
                 }
             }
             Op::Rename { from, to } => {
-                let (present, free) = if undo { (to, from) } else { (from, to) };
-                match (!present.exists(), free.symlink_metadata().is_ok()) {
-                    (true, _) => (
-                        false,
-                        tr("Cannot undo: %1 is gone").replace("%1", &present.display().to_string()),
-                    ),
-                    (_, true) => (
-                        false,
-                        tr("Cannot undo: %1 already exists")
-                            .replace("%1", &free.display().to_string()),
-                    ),
-                    _ => (true, String::new()),
+                // One undo covers the whole batch: every pair must still hold.
+                let mut why = String::new();
+                for (f, t) in from.iter().zip(to) {
+                    let (present, free) = if undo { (t, f) } else { (f, t) };
+                    if !present.exists() {
+                        why = tr("Cannot undo: %1 is gone")
+                            .replace("%1", &present.display().to_string());
+                        break;
+                    }
+                    if free.symlink_metadata().is_ok() {
+                        why = tr("Cannot undo: %1 already exists")
+                            .replace("%1", &free.display().to_string());
+                        break;
+                    }
                 }
+                (why.is_empty(), why)
             }
             Op::CreateFolder(p) | Op::CreateFile(p) => {
                 if undo {
@@ -1642,15 +1659,21 @@ impl App {
                 }
             }
             Op::Rename { from, to } => {
-                let (src, dst) = if undo {
-                    (to.clone(), from.clone())
+                let pairs: Vec<(PathBuf, PathBuf)> = if undo {
+                    to.iter()
+                        .zip(from)
+                        .map(|(t, f)| (t.clone(), f.clone()))
+                        .collect()
                 } else {
-                    (from.clone(), to.clone())
+                    from.iter()
+                        .zip(to)
+                        .map(|(f, t)| (f.clone(), t.clone()))
+                        .collect()
                 };
                 Box::new(move || {
-                    std::fs::rename(&src, &dst)
-                        .map(|_| ())
-                        .map_err(|e| e.to_string())
+                    // bulk_apply orders chains and reverts on failure, so the batch never
+                    // stays half-renamed even if undo or redo hits a problem mid-way.
+                    files::bulk_apply(pairs).map(|_| ())
                 })
             }
             Op::CreateFolder(p) => {
@@ -1698,7 +1721,7 @@ impl App {
             Op::Move { from, to } | Op::Copy { from, to } => {
                 from.iter().chain(to.iter()).cloned().collect()
             }
-            Op::Rename { from, to } => vec![from.clone(), to.clone()],
+            Op::Rename { from, to } => from.iter().chain(to.iter()).cloned().collect(),
             Op::CreateFolder(p) | Op::CreateFile(p) => vec![p.clone()],
             Op::Trash(paths) => paths.clone(),
         };
@@ -2763,6 +2786,18 @@ impl App {
                     });
                 }
             }
+            Action::AskBulkRename(targets) => {
+                if !targets.is_empty() {
+                    self.open_dialog(Dialog::BulkRename {
+                        targets,
+                        pattern: String::new(),
+                        replacement: String::new(),
+                        regex: false,
+                        plan: Err(tr("Enter something to find")),
+                    });
+                    self.focus_bulk = true;
+                }
+            }
             Action::AskNewFolder => self.open_dialog(Dialog::NewFolder {
                 text: tr("New Folder"),
                 error: None,
@@ -3207,7 +3242,15 @@ impl App {
                 self.open_dialog(Dialog::Help);
                 None
             }
-            Key::F2 => Some(Action::AskRename),
+            // F2 renames one file directly; with several selected it opens the bulk dialog.
+            Key::F2 => {
+                let targets = self.targets();
+                match targets.as_slice() {
+                    [_one] => Some(Action::AskRename),
+                    many if !many.is_empty() => Some(Action::AskBulkRename(targets)),
+                    _ => None,
+                }
+            }
             Key::F3 => Some(Action::ToggleSplit),
             Key::F4 => Some(Action::Terminal),
             Key::F6 => Some(Action::SwitchPane),
@@ -4550,6 +4593,12 @@ impl App {
                 !self.redo.is_empty(),
             ),
             (tr("Rename…"), "F2", Action::AskRename, single),
+            (
+                tr("Bulk rename…"),
+                "",
+                Action::AskBulkRename(self.targets()),
+                self.targets().len() > 1,
+            ),
             (tr("Move to Trash"), "Del", Action::Trash, true),
             (tr("Delete…"), "Shift+Del", Action::AskDelete, true),
         ] {
@@ -4686,6 +4735,8 @@ impl App {
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
+        // Taken before the dialog borrow: the bulk dialog asks for focus on its first field.
+        let focus_bulk = std::mem::take(&mut self.focus_bulk);
         let Some(dialog) = &mut self.dialog else {
             return;
         };
@@ -4718,6 +4769,7 @@ impl App {
                 ui.set_width(380.0);
                 let title = match dialog {
                     Dialog::Rename { .. } => Some(tr("Rename")),
+                    Dialog::BulkRename { .. } => Some(tr("Bulk rename")),
                     Dialog::NewFolder { .. } => Some(tr("New Folder")),
                     Dialog::NewFile { .. } => Some(tr("New Text File")),
                     Dialog::Compress { .. } => Some(tr("Compress")),
@@ -4742,6 +4794,91 @@ impl App {
                             ui.label(RichText::new(e.as_str()).color(p.red));
                         }
                         confirm = enter;
+                    }
+                    Dialog::BulkRename {
+                        targets,
+                        pattern,
+                        replacement,
+                        regex,
+                        plan,
+                    } => {
+                        ui.label(RichText::new(trn("%n items", targets.len())).color(p.dim));
+                        ui.add_space(6.0);
+                        let find = ui.add(
+                            TextEdit::singleline(pattern)
+                                .hint_text(tr("Find"))
+                                .desired_width(f32::INFINITY)
+                                .margin(Margin::symmetric(8, 6)),
+                        );
+                        if focus_bulk {
+                            find.request_focus();
+                        }
+                        let repl = ui.add(
+                            TextEdit::singleline(replacement)
+                                .hint_text(tr("Replace with"))
+                                .desired_width(f32::INFINITY)
+                                .margin(Margin::symmetric(8, 6)),
+                        );
+                        let rx = ui.checkbox(regex, tr("Regex"));
+                        // The preview follows the fields: recomputed on every change, on this
+                        // thread — it is a handful of stat calls, not a disk sweep.
+                        if find.changed() || repl.changed() || rx.changed() {
+                            *plan = if pattern.is_empty() {
+                                Err(tr("Enter something to find"))
+                            } else {
+                                files::bulk_plan(targets, pattern, replacement, *regex)
+                            };
+                        }
+                        ui.add_space(4.0);
+                        match plan {
+                            Err(e) => {
+                                ui.label(RichText::new(e.as_str()).color(p.red));
+                            }
+                            Ok(pairs) => {
+                                for (from, to) in pairs.iter().take(8) {
+                                    let before =
+                                        from.file_name().unwrap_or_default().to_string_lossy();
+                                    if from == to {
+                                        // Unchanged: greyed, so the eye skips it.
+                                        ui.label(RichText::new(before.as_ref()).color(p.dim));
+                                    } else {
+                                        let after =
+                                            to.file_name().unwrap_or_default().to_string_lossy();
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new(before.as_ref()).color(p.dim));
+                                            ui.label(RichText::new("→").color(p.dim));
+                                            ui.label(RichText::new(after.as_ref()).color(p.accent));
+                                        });
+                                    }
+                                }
+                                if pairs.len() > 8 {
+                                    ui.label(
+                                        RichText::new(
+                                            tr("…and %1 more")
+                                                .replace("%1", &(pairs.len() - 8).to_string()),
+                                        )
+                                        .color(p.dim),
+                                    );
+                                }
+                            }
+                        }
+                        ui.add_space(10.0);
+                        // In a row of its own, or right_to_left takes all the height there is.
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let ready = plan.is_ok();
+                                let rename = egui::Button::new(
+                                    RichText::new(tr("Rename")).color(crate::theme::on(p.accent)),
+                                )
+                                .fill(p.accent);
+                                if ui.add_enabled(ready, rename).clicked() || (enter && ready) {
+                                    confirm = true;
+                                }
+                                if ui.button(tr("Cancel")).clicked() {
+                                    close = true;
+                                }
+                            });
+                        });
                     }
                     Dialog::Properties(props) => {
                         ui.set_width(460.0);
@@ -5002,6 +5139,7 @@ impl App {
                         | Dialog::Extract { .. }
                         | Dialog::Properties(_)
                         | Dialog::OpenWith { .. }
+                        | Dialog::BulkRename { .. }
                 ) {
                     ui.add_space(10.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -5123,8 +5261,8 @@ impl App {
                 match result {
                     Ok(target) => {
                         self.record(Op::Rename {
-                            from: path,
-                            to: target.clone(),
+                            from: vec![path],
+                            to: vec![target.clone()],
                         });
                         self.reload(Some(target));
                     }
@@ -5134,6 +5272,43 @@ impl App {
                             text,
                             error: Some(error),
                         })
+                    }
+                }
+            }
+            Some(Dialog::BulkRename {
+                targets,
+                pattern,
+                replacement,
+                regex,
+                plan,
+            }) => {
+                match plan {
+                    Ok(pairs) => {
+                        // Pairs that keep their name are skipped by bulk_apply and must not
+                        // enter the Op: an undo of a no-op pair would find its spot taken.
+                        let changed: Vec<(PathBuf, PathBuf)> =
+                            pairs.into_iter().filter(|(a, b)| a != b).collect();
+                        if !changed.is_empty() {
+                            let (from, to): (Vec<_>, Vec<_>) = changed.iter().cloned().unzip();
+                            let n = changed.len();
+                            // One undo entry for the whole batch. If the job fails, bulk_apply
+                            // reverts what it did and this Op turns undoable-into-refused,
+                            // which the validity check reports — never a wrong rename.
+                            self.record(Op::Rename { from, to });
+                            self.job(tr("Renaming…"), move || {
+                                files::bulk_apply(changed).map(|_| trn("Renamed %n items", n))
+                            });
+                        }
+                    }
+                    Err(error) => {
+                        // Only reachable if the disk changed between preview and confirm.
+                        self.dialog = Some(Dialog::BulkRename {
+                            targets,
+                            pattern,
+                            replacement,
+                            regex,
+                            plan: Err(error),
+                        });
                     }
                 }
             }
@@ -7740,6 +7915,76 @@ mod monitor_tests {
             timed_frame(&ctx, &mut app, 7.0);
         }
         assert_eq!(app.entries.len(), 1, "monitoring is off");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod bulk_tests {
+    use super::*;
+
+    fn settle(ctx: &egui::Context, app: &mut App) {
+        for _ in 0..30 {
+            std::thread::sleep(Duration::from_millis(10));
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.poll(ui.ctx());
+                app.draw(ui);
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn bulk_rename_dialog_confirms_and_undoes_as_one() {
+        let dir = std::env::temp_dir().join(format!("ferry-bulk-dialog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let names: Vec<PathBuf> = ["IMG_1.jpg", "IMG_2.jpg", "IMG_3.jpg"]
+            .iter()
+            .map(|n| dir.join(n))
+            .collect();
+        for name in &names {
+            std::fs::write(name, "x").unwrap();
+        }
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, dir.clone(), None);
+        settle(&ctx, &mut app);
+
+        // Open the dialog the way F2 does on a selection, then fill the fields as the
+        // dialog itself would while the user types.
+        app.apply(Action::AskBulkRename(names.clone()));
+        let Some(Dialog::BulkRename { pattern, plan, .. }) = &mut app.dialog else {
+            panic!("the dialog opened");
+        };
+        *pattern = "IMG".into();
+        *plan = files::bulk_plan(&names, "IMG", "photo", false);
+        assert_eq!(plan.as_ref().unwrap().len(), 3);
+
+        // Confirm: the job renames on a background thread, so frames settle it.
+        app.confirm();
+        settle(&ctx, &mut app);
+        for name in ["photo_1.jpg", "photo_2.jpg", "photo_3.jpg"] {
+            assert!(dir.join(name).exists(), "{name} landed");
+        }
+        // The batch is one undo entry covering all three.
+        assert_eq!(app.undo.len(), 1);
+        assert!(matches!(
+            &app.undo[0],
+            Op::Rename { from, to } if from.len() == 3 && to.len() == 3
+        ));
+
+        // Undo puts every name back; redo takes them forward again.
+        app.apply(Action::Undo);
+        settle(&ctx, &mut app);
+        for name in ["IMG_1.jpg", "IMG_2.jpg", "IMG_3.jpg"] {
+            assert!(dir.join(name).exists(), "{name} restored");
+        }
+        app.apply(Action::Redo);
+        settle(&ctx, &mut app);
+        for name in ["photo_1.jpg", "photo_2.jpg", "photo_3.jpg"] {
+            assert!(dir.join(name).exists(), "{name} re-applied");
+        }
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -19,6 +19,10 @@
     "one": "Deleted %n item",
     "other": "Deleted %n items"
   },
+  "Renamed %n items": {
+    "one": "Renamed %n item",
+    "other": "Renamed %n items"
+  },
   "Permanently delete %n items?": {
     "one": "Permanently delete %n item?",
     "other": "Permanently delete %n items?"

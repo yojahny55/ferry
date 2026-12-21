@@ -13,6 +13,9 @@ All notable changes to Ferry are documented here. The format follows
   deepest one; Ctrl+L starts from the deepest column.
 - "Open With…" in a file's menu: pick which installed app opens it, with the current default
   marked, and an "Always use this app" box to make the pick the system default.
+- Bulk rename (F2 with several files selected, or "Bulk rename…" in a file's menu): find and
+  replace in many names at once, with a literal or regex mode, a live preview, and one undo for
+  the whole batch.
 
 ### Changed
 

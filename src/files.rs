@@ -11,6 +11,8 @@ use std::process::Command;
 use std::str::Chars;
 use std::time::SystemTime;
 
+use grep_matcher::{Captures as _, Matcher as _};
+
 use crate::i18n::tr;
 
 pub struct Entry {
@@ -227,6 +229,153 @@ pub fn check_name(dir: &Path, name: &str, current: Option<&Path>) -> Result<Path
         return Err(tr("%1 already exists").replace("%1", name));
     }
     Ok(target)
+}
+
+/// The bulk rename's plan: every target's name with `pattern` replaced — all occurrences when
+/// literal, every match when regex (`$1`-style captures allowed) — refused when a name comes out
+/// unusable, lands on a file that is not being renamed, or two targets would take one name.
+/// Targets must share one folder; a target whose name does not change stays in the plan so the
+/// preview can grey it, and `bulk_apply` skips those.
+pub fn bulk_plan(
+    targets: &[PathBuf],
+    pattern: &str,
+    replacement: &str,
+    regex: bool,
+) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    if pattern.is_empty() {
+        return Err(tr("Enter something to find"));
+    }
+    if targets
+        .iter()
+        .map(|p| p.parent())
+        .collect::<Vec<_>>()
+        .windows(2)
+        .any(|w| w[0] != w[1])
+    {
+        return Err(tr("Bulk rename needs files from one folder"));
+    }
+    let matcher = if regex {
+        Some(grep_regex::RegexMatcher::new(pattern).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    let mut caps = match &matcher {
+        Some(m) => Some(m.new_captures().map_err(|e| e.to_string())?),
+        None => None,
+    };
+    let mut plan = Vec::with_capacity(targets.len());
+    for path in targets {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let new_name = match (&matcher, caps.as_mut()) {
+            (Some(m), Some(c)) => {
+                let mut dst = Vec::new();
+                m.replace_with_captures(name.as_bytes(), c, &mut dst, |caps, dst| {
+                    // $1-style numbers and $name-style groups both expand; an unknown name
+                    // expands to nothing, as in sed and grep.
+                    caps.interpolate(
+                        |name| m.capture_index(name),
+                        name.as_bytes(),
+                        replacement.as_bytes(),
+                        dst,
+                    );
+                    true
+                })
+                .map_err(|e| e.to_string())?;
+                String::from_utf8_lossy(&dst).into_owned()
+            }
+            _ => name.replace(pattern, replacement),
+        };
+        if new_name.is_empty() || new_name == "." || new_name == ".." || new_name.contains('/') {
+            return Err(tr("That name can't be used"));
+        }
+        let to = path.with_file_name(&new_name);
+        plan.push((path.clone(), to));
+    }
+    // With every new name known, check the spots: a renamed file may take a spot another
+    // renamed file is leaving, but never one that stays put, and never the same spot as
+    // another rename. Keeping a name is fine — the preview greys it.
+    for (i, (from, to)) in plan.iter().enumerate() {
+        if from == to {
+            continue;
+        }
+        let leaves = plan.iter().any(|(f2, t2)| f2 == to && f2 != t2);
+        let twin = plan
+            .iter()
+            .enumerate()
+            .any(|(j, (_, t2))| j != i && t2 == to);
+        if twin || (to.symlink_metadata().is_ok() && !leaves) {
+            return Err(tr("%1 already exists").replace("%1", &to.display().to_string()));
+        }
+    }
+    Ok(plan)
+}
+
+/// Renames each planned pair, reverting the ones already done when one fails, so a batch is never
+/// left half-renamed. Pairs whose name does not change are skipped; returns what was renamed.
+/// A pair waits while another pair still sits on its destination, so chains (a takes b's name
+/// while b moves on) work; a pure cycle (a swap) goes through temp names, since nothing can move
+/// until something moves.
+pub fn bulk_apply(plan: Vec<(PathBuf, PathBuf)>) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    fn revert(steps: &[(PathBuf, PathBuf)]) {
+        // Best effort, in reverse: the failure that started the revert is the one reported.
+        for (old, new) in steps.iter().rev() {
+            let _ = fs::rename(new, old);
+        }
+    }
+    let mut pending: Vec<(PathBuf, PathBuf)> = plan.into_iter().filter(|(a, b)| a != b).collect();
+    // Every rename actually performed, in order — reversing these undoes the batch exactly.
+    let mut steps: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut done: Vec<(PathBuf, PathBuf)> = Vec::new();
+    while !pending.is_empty() {
+        let ready = pending
+            .iter()
+            .position(|(_, to)| !pending.iter().any(|(from, _)| from == to));
+        match ready {
+            Some(i) => {
+                let (from, to) = pending.remove(i);
+                if let Err(e) = fs::rename(&from, &to) {
+                    revert(&steps);
+                    return Err(e.to_string());
+                }
+                steps.push((from.clone(), to.clone()));
+                done.push((from, to));
+            }
+            None => {
+                // Every remaining pair waits on another: a cycle. Set all sources aside under
+                // temp names first, then move each into its final spot.
+                let dir = pending[0].0.parent().unwrap_or(Path::new("")).to_path_buf();
+                let mut serial = 0;
+                let mut temps = Vec::with_capacity(pending.len());
+                for (from, _) in &pending {
+                    let mut temp =
+                        dir.join(format!(".ferry-rename-{}-{}", std::process::id(), serial));
+                    while temp.symlink_metadata().is_ok() {
+                        serial += 1;
+                        temp = dir.join(format!(".ferry-rename-{}-{}", std::process::id(), serial));
+                    }
+                    serial += 1;
+                    if let Err(e) = fs::rename(from, &temp) {
+                        revert(&steps);
+                        return Err(e.to_string());
+                    }
+                    steps.push((from.clone(), temp.clone()));
+                    temps.push(temp);
+                }
+                for ((from, to), temp) in pending.drain(..).zip(temps) {
+                    if let Err(e) = fs::rename(&temp, &to) {
+                        revert(&steps);
+                        return Err(e.to_string());
+                    }
+                    steps.push((temp, to.clone()));
+                    done.push((from, to));
+                }
+            }
+        }
+    }
+    Ok(done)
 }
 
 pub fn free_space(path: &Path) -> Option<u64> {
@@ -556,6 +705,146 @@ mod tests {
             Ok(dir.join("a"))
         );
         assert_eq!(check_name(&dir, " b ", None), Ok(dir.join("b")));
+    }
+
+    #[test]
+    fn bulk_plan_literal_replaces_all_occurrences() {
+        let dir = temp();
+        let a = dir.join("x-ray-x");
+        let b = dir.join("plain");
+        assert_eq!(
+            bulk_plan(&[a.clone(), b.clone()], "x", "1", false).unwrap(),
+            [
+                (a.clone(), dir.join("1-ray-1")),
+                // A name the pattern misses stays in the plan, unchanged.
+                (b.clone(), dir.join("plain"))
+            ]
+        );
+        assert!(bulk_plan(&[a], "", "1", false).is_err());
+    }
+
+    #[test]
+    fn bulk_plan_regex_uses_captures() {
+        let dir = temp();
+        let a = dir.join("IMG_1234.jpg");
+        let plan = bulk_plan(
+            std::slice::from_ref(&a),
+            r"IMG_(\d+)\.jpg",
+            "vacation-$1.jpg",
+            true,
+        )
+        .unwrap();
+        assert_eq!(plan, [(a.clone(), dir.join("vacation-1234.jpg"))]);
+        // Named groups expand too; an unknown name expands to nothing.
+        let b = dir.join("IMG_7.jpg");
+        let plan = bulk_plan(
+            std::slice::from_ref(&b),
+            r"IMG_(?<n>\d+)\.jpg",
+            "$n-$nope.jpg",
+            true,
+        )
+        .unwrap();
+        assert_eq!(plan, [(b, dir.join("7-.jpg"))]);
+        // A pattern that does not compile is refused, not panicked on.
+        assert!(bulk_plan(&[a], "(", "", true).is_err());
+    }
+
+    #[test]
+    fn bulk_plan_refuses_clashes_and_bad_names() {
+        let dir = temp();
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        fs::write(&b, "x").unwrap();
+        // Landing on a file that is not being renamed.
+        let err = bulk_plan(std::slice::from_ref(&a), "a", "b", false).unwrap_err();
+        assert!(err.contains("b.txt"), "{err}");
+        // Two targets landing on one name.
+        let c = dir.join("ca.txt");
+        let d = dir.join("cb.txt");
+        assert!(bulk_plan(&[c, d], "^[a-z]+", "X", true).is_err());
+        // A name that comes out empty, and files from more than one folder.
+        assert!(bulk_plan(std::slice::from_ref(&a), "a.txt", "", false).is_err());
+        let sub = dir.join("sub");
+        fs::create_dir(&sub).unwrap();
+        assert!(bulk_plan(&[a, sub.join("a.txt")], "a", "z", false).is_err());
+    }
+
+    #[test]
+    fn bulk_plan_allows_chains_but_not_stays() {
+        let dir = temp();
+        // a.txt takes b.txt's spot while b.txt moves on: allowed, apply orders it.
+        let p = dir.join("a.txt");
+        let q = dir.join("b.txt");
+        let r = dir.join("b.txt2");
+        for f in [&p, &q, &r] {
+            fs::write(f, "x").unwrap();
+        }
+        assert_eq!(
+            bulk_plan(&[p, q, r], "b.txt", "c.txt", false)
+                .unwrap()
+                .len(),
+            3
+        );
+        // A spot held by a target that stays put would overwrite it: refused.
+        let s = dir.join("s.txt");
+        let t = dir.join("t.txt");
+        fs::write(&t, "x").unwrap();
+        assert!(bulk_plan(&[s, t], "s", "t", false).is_err());
+    }
+
+    #[test]
+    fn bulk_apply_renames_and_reverts_on_failure() {
+        let dir = temp();
+        let a = dir.join("a");
+        let b = dir.join("b");
+        fs::write(&a, "1").unwrap();
+        fs::write(&b, "2").unwrap();
+        // Unchanged pairs are skipped, not renamed onto themselves.
+        let plan = vec![(a.clone(), dir.join("a")), (b.clone(), dir.join("b2"))];
+        assert_eq!(bulk_apply(plan).unwrap(), [(b.clone(), dir.join("b2"))]);
+        assert!(dir.join("a").exists() && dir.join("b2").exists());
+
+        // A pair that cannot be renamed reverts the ones before it.
+        let locked = dir.join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::write(locked.join("keep"), "x").unwrap();
+        // The destination holds a folder of its own, so the rename fails.
+        let c = dir.join("c");
+        fs::create_dir(&c).unwrap();
+        fs::write(c.join("keep"), "x").unwrap();
+        let plan = vec![(dir.join("b2"), dir.join("b3")), (locked, c)];
+        assert!(bulk_apply(plan).is_err());
+        assert!(dir.join("b2").exists() && !dir.join("b3").exists());
+    }
+
+    #[test]
+    fn bulk_apply_orders_chains_and_swaps() {
+        let dir = temp();
+        // a takes b's name while b moves on: b must go first.
+        let a = dir.join("a");
+        let b = dir.join("b");
+        fs::write(&a, "1").unwrap();
+        fs::write(&b, "2").unwrap();
+        let plan = vec![(a.clone(), dir.join("b")), (b.clone(), dir.join("c"))];
+        assert_eq!(bulk_apply(plan).unwrap().len(), 2);
+        assert!(!a.exists() && dir.join("b").exists() && dir.join("c").exists());
+        assert_eq!(fs::read(dir.join("c")).unwrap(), b"2");
+
+        // A pure swap: neither can move first, so both go through temp names.
+        let x = dir.join("x");
+        let y = dir.join("y");
+        fs::write(&x, "X").unwrap();
+        fs::write(&y, "Y").unwrap();
+        bulk_apply(vec![(x.clone(), y.clone()), (y.clone(), x.clone())]).unwrap();
+        assert_eq!(fs::read(&x).unwrap(), b"Y");
+        assert_eq!(fs::read(&y).unwrap(), b"X");
+        // No temp name is left behind.
+        assert!(
+            !dir.read_dir()
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .any(|e| e.file_name().to_string_lossy().starts_with(".ferry-rename"))
+        );
     }
 
     #[test]

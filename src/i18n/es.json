@@ -19,6 +19,10 @@
     "one": "%n elemento eliminado",
     "other": "%n elementos eliminados"
   },
+  "Renamed %n items": {
+    "one": "%n elemento renombrado",
+    "other": "%n elementos renombrados"
+  },
   "Permanently delete %n items?": {
     "one": "¿Eliminar %n elemento para siempre?",
     "other": "¿Eliminar %n elementos para siempre?"
@@ -38,6 +42,15 @@
   "Can't put %1 inside itself": "No se puede poner %1 dentro de sí mismo",
   "That name can't be used": "Ese nombre no se puede usar",
   "%1 already exists": "%1 ya existe",
+  "Bulk rename…": "Renombrar en lote…",
+  "Bulk rename": "Renombrar en lote",
+  "Bulk rename needs files from one folder":
+    "El renombrado en lote necesita archivos de una sola carpeta",
+  "Enter something to find": "Escribe algo para buscar",
+  "Find": "Buscar",
+  "Replace with": "Reemplazar con",
+  "Regex": "Expresión regular",
+  "Renaming…": "Renombrando…",
   "Home": "Inicio",
   "Desktop": "Escritorio",
   "Documents": "Documentos",
