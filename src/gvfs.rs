@@ -57,23 +57,46 @@ pub fn parse_listing(out: &str) -> Vec<Listing> {
     entries
 }
 
-/// Lists one folder through `gio`, blocking. The error is a message for the status bar.
-pub fn list(gio_bin: &str, uri: &str) -> Result<Vec<Listing>, String> {
-    let out = Command::new(gio_bin)
-        .args(["list", "-l", "-h", "-u", uri])
+/// How long one `gio` call may take before it is given up: a server that stopped answering
+/// must not leave the pane loading forever.
+const GIO_TIMEOUT: &str = "30";
+
+/// Runs `gio <args>` under coreutils' `timeout`, with no stdin so a password prompt can't wait
+/// on a terminal. The error is gio's own one-line message, for the status bar.
+fn gio(gio_bin: &str, args: &[&str]) -> Result<String, String> {
+    let out = Command::new("timeout")
+        .arg(GIO_TIMEOUT)
+        .arg(gio_bin)
+        .args(args)
+        .stdin(std::process::Stdio::null())
         .output()
         .map_err(|e| format!("gio: {e}"))?;
-    if !out.status.success() {
-        // gio prints one clean line like "gio: smb://x/y: Error opening directory …".
-        let msg = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-        return Err(if msg.is_empty() {
-            format!("gio: {uri}")
-        } else {
-            msg
-        });
+    if out.status.success() {
+        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
     }
-    let text = String::from_utf8_lossy(&out.stdout).into_owned();
-    Ok(parse_listing(&text))
+    // timeout exits 124 when it had to stop gio.
+    if out.status.code() == Some(124) {
+        return Err(crate::i18n::tr("%1 didn't answer in time").replace("%1", args[args.len() - 1]));
+    }
+    // gio prints one clean line like "gio: smb://x/y: Error opening directory …".
+    let msg = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    Err(if msg.is_empty() {
+        format!("gio: {}", args[args.len() - 1])
+    } else {
+        msg
+    })
+}
+
+/// Lists one folder through `gio`, blocking. A location GVfs hasn't mounted yet (a share
+/// opened for the first time) is mounted with the saved credentials, then listed again.
+pub fn list(gio_bin: &str, uri: &str) -> Result<Vec<Listing>, String> {
+    let listed = gio(gio_bin, &["list", "-l", "-h", "-u", uri]).or_else(|first| {
+        // Mounting asks for nothing new: without saved credentials it fails, and the
+        // listing's own error is the one worth showing.
+        gio(gio_bin, &["mount", uri]).map_err(|_| first.clone())?;
+        gio(gio_bin, &["list", "-l", "-h", "-u", uri])
+    })?;
+    Ok(parse_listing(&listed))
 }
 
 /// Builds the `Entry` for one listing line. The path holds the child's URI text, not a
@@ -206,6 +229,32 @@ mod tests {
         let inner = entries.iter().find(|e| e.name == "inner").unwrap();
         assert!(inner.is_dir);
         assert!(inner.uri.ends_with("/inner"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_unmounted_share_is_mounted_then_listed() {
+        let dir = std::env::temp_dir().join(format!("ferry-gvfs-mount-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A stand-in gio: "list" fails until "mount" has run.
+        let stub = dir.join("gio");
+        let marker = dir.join("mounted");
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\ncase $1 in\n mount) touch '{m}' ;;\n \
+                 list) [ -e '{m}' ] || {{ echo 'gio: not mounted' >&2; exit 1; }}\n  \
+                 printf 'smb://s/share/a.txt\\t1\\t(regular)\\n' ;;\nesac\n",
+                m = marker.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let entries = list(&stub.to_string_lossy(), "smb://s/share").unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "a.txt");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
