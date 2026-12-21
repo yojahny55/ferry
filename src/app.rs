@@ -1764,6 +1764,7 @@ impl App {
             Op::Rename { from, to } => {
                 // One undo covers the whole batch: every pair must still hold.
                 let mut why = String::new();
+                let (presents, _) = if undo { (to, from) } else { (from, to) };
                 for (f, t) in from.iter().zip(to) {
                     let (present, free) = if undo { (t, f) } else { (f, t) };
                     if !present.exists() {
@@ -1771,7 +1772,9 @@ impl App {
                             .replace("%1", &present.display().to_string());
                         break;
                     }
-                    if free.symlink_metadata().is_ok() {
+                    // A spot held by another item of the batch frees up as that one moves on
+                    // (a swap, a chain); bulk_apply orders the moves and never replaces.
+                    if free.symlink_metadata().is_ok() && !presents.contains(free) {
                         why = tr("Cannot undo: %1 already exists")
                             .replace("%1", &free.display().to_string());
                         break;
@@ -8900,6 +8903,42 @@ mod bulk_tests {
             assert!(dir.join(name).exists(), "{name} re-applied");
         }
 
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_swap_undoes_and_redoes() {
+        let dir = std::env::temp_dir().join(format!("ferry-bulk-swap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a"), "A").unwrap();
+        std::fs::write(dir.join("b"), "B").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, dir.clone(), None);
+        settle(&ctx, &mut app);
+
+        // A regex swap: a → b and b → a in one batch.
+        let names = vec![dir.join("a"), dir.join("b")];
+        app.apply(Action::AskBulkRename(names.clone()));
+        let Some(Dialog::BulkRename { plan, .. }) = &mut app.dialog else {
+            panic!("the dialog opened");
+        };
+        *plan = Ok(vec![
+            (dir.join("a"), dir.join("b")),
+            (dir.join("b"), dir.join("a")),
+        ]);
+        app.confirm();
+        settle(&ctx, &mut app);
+        let read = |n: &str| std::fs::read_to_string(dir.join(n)).unwrap();
+        assert_eq!((read("a"), read("b")), ("B".into(), "A".into()));
+
+        // Each spot is taken, but by the other half of the swap: undo must still go ahead.
+        app.apply(Action::Undo);
+        settle(&ctx, &mut app);
+        assert_eq!((read("a"), read("b")), ("A".into(), "B".into()));
+        app.apply(Action::Redo);
+        settle(&ctx, &mut app);
+        assert_eq!((read("a"), read("b")), ("B".into(), "A".into()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
