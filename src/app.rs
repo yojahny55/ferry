@@ -6407,6 +6407,8 @@ impl App {
                                 mtime != pane.dir_mtime
                             }
                         };
+                        // "monitor": false turns off every automatic reload, the mtime one too.
+                        let changed = changed && self.monitor;
                         // The mtime missed it but the names did not: reload anyway, keeping
                         // the selection like any other refresh.
                         let monitor = !changed && self.monitor_hit(id, sig, ctx.input(|i| i.time));
@@ -6467,6 +6469,7 @@ impl App {
             }
             // Off the UI thread too: the shown folder may sit on a mount that stops answering.
             // Every pane is watched, not just the active one; each skips while it checks or loads.
+            let monitor = self.monitor;
             let watch = |pane: &mut Pane| {
                 // A GVfs pane is not watched: the mtime and getdents fingerprint mean
                 // nothing for a URI, and `gio` would be asked every second.
@@ -6478,7 +6481,9 @@ impl App {
                         // The names fold runs here too, not just the mtime: some mounts do not
                         // bump a folder's mtime, and a rename can leave the count untouched.
                         // One getdents pass, no stat per entry — this runs every second.
-                        let sig = std::fs::read_dir(&path).ok().map(|read| {
+                        // With monitoring off only the free space is wanted; skip the listing.
+                        let read = monitor.then(|| std::fs::read_dir(&path).ok()).flatten();
+                        let sig = read.map(|read| {
                             fold(
                                 read.filter_map(Result::ok)
                                     .map(|e| e.file_name().to_string_lossy().into_owned()),
@@ -8831,8 +8836,8 @@ mod monitor_tests {
         app.monitor = false;
         assert!(until(&ctx, &mut app, 0.0, |app| app.entries.len() == 1));
 
+        // The folder's mtime moves too: that alone used to reload it even with monitoring off.
         std::fs::remove_file(dir.join("gone")).unwrap();
-        app.tabs[0].dir_mtime = mtime(&dir);
 
         // Well past when monitoring would have reloaded: the folder stays as it was.
         assert!(until(&ctx, &mut app, 5.0, |app| app.entries.len() == 1));
