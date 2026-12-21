@@ -273,7 +273,6 @@
   "Compress…": "Comprimir…",
   "Compress": "Comprimir",
   "Reading the archive…": "Leyendo el archivo comprimido…",
-  "…and %1 more": "…y %1 más",
   "Give the archive a name, without /": "Ponle un nombre al archivo comprimido, sin /",
   "Compressing into %1…": "Comprimiendo en %1…",
   "Created %1": "%1 creado",
@@ -367,5 +366,7 @@
   "line %1: %2": "línea %1: %2",
   "`%1` is not `\"action\" = \"chord\"`": "`%1` no es `\"acción\" = \"atajo\"`",
   "unknown action `%1`": "acción desconocida `%1`",
-  "`%1` is kept for a built-in shortcut": "`%1` está reservado para un atajo integrado"
+  "`%1` is kept for a built-in shortcut": "`%1` está reservado para un atajo integrado",
+  "…and %n more": {"one": "…y %n más", "other": "…y %n más"},
+  "The dropped text is too large to save as a file": "El texto soltado es demasiado grande para guardarlo como archivo"
 }

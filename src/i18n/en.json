@@ -74,5 +74,6 @@
   "%n line of your keybindings file was ignored": {
     "one": "%n line of your keybindings file was ignored",
     "other": "%n lines of your keybindings file were ignored"
-  }
+  },
+  "…and %n more": {"one": "…and %n more", "other": "…and %n more"}
 }

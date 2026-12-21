@@ -40,6 +40,10 @@ use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, event_created_child,
 };
 
+/// The most a drop is read: plenty for a list of files or a pasted note, and small enough
+/// that saving dropped text as a file never stalls the window. Text over it is refused.
+pub const MAX_DROP: usize = 4 * 1024 * 1024;
+
 /// What another app dropped onto Ferry. Paths are the dragged files (from text/uri-list),
 /// links the dragged non-file URIs kept as text, and text the plain text when there were no
 /// paths. What Ferry does with them is the app's business.
@@ -528,9 +532,10 @@ fn read_drop(
     std::thread::Builder::new()
         .name("ferry-drop".into())
         .spawn(move || {
-            let mut file = std::fs::File::from(read_fd);
+            let file = std::fs::File::from(read_fd);
             let mut data = Vec::new();
-            let _ = file.read_to_end(&mut data);
+            // One byte over the cap is enough to tell that it was too large.
+            let _ = file.take(MAX_DROP as u64 + 1).read_to_end(&mut data);
             let text = String::from_utf8_lossy(&data).into_owned();
             let (paths, links) = if mime == "text/uri-list" {
                 parse_uri_list(&text)

@@ -3460,6 +3460,9 @@ impl App {
         }
         match crate::dnd::classify(&dropped) {
             crate::dnd::DropKind::Paths => self.paste(dropped.paths, false),
+            crate::dnd::DropKind::Text if dropped.text.len() > crate::dnd::MAX_DROP => {
+                self.error(tr("The dropped text is too large to save as a file"));
+            }
             crate::dnd::DropKind::Text => {
                 self.open_dialog(Dialog::NewFile {
                     text: tr("untitled.txt"),
@@ -5327,7 +5330,17 @@ impl App {
                     ..
                 } = dialog
                 {
-                    let preview: String = content.lines().take(8).collect::<Vec<_>>().join("\n");
+                    // Eight lines of at most 120 characters each: one huge line can't
+                    // stretch the dialog or cost a frame to lay out.
+                    let preview: String = content
+                        .lines()
+                        .take(8)
+                        .map(|line| match line.char_indices().nth(120) {
+                            Some((cut, _)) => format!("{}…", &line[..cut]),
+                            None => line.to_owned(),
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
                     ui.label(RichText::new(preview).color(p.dim).monospace().size(12.0));
                     ui.add_space(6.0);
                 }
@@ -5405,8 +5418,7 @@ impl App {
                                 if pairs.len() > 8 {
                                     ui.label(
                                         RichText::new(
-                                            tr("…and %1 more")
-                                                .replace("%1", &(pairs.len() - 8).to_string()),
+                                            trn("…and %n more", pairs.len() - 8),
                                         )
                                         .color(p.dim),
                                     );
@@ -5467,7 +5479,7 @@ impl App {
                                 if names.len() > 10 {
                                     ui.label(
                                         RichText::new(
-                                            tr("…and %1 more").replace("%1", &(names.len() - 10).to_string()),
+                                            trn("…and %n more", names.len() - 10),
                                         )
                                         .color(p.dim),
                                     );
@@ -9335,6 +9347,28 @@ mod drop_tests {
             "dropped text"
         );
         app.close_editor();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn text_over_the_cap_is_refused() {
+        let dir = std::env::temp_dir().join(format!("ferry-drop-big-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, dir.clone(), None);
+        settle(&ctx, &mut app);
+        drop_event(
+            &mut app,
+            crate::dnd::Dropped {
+                paths: vec![],
+                links: vec![],
+                text: "x".repeat(crate::dnd::MAX_DROP + 1),
+            },
+        );
+        settle(&ctx, &mut app);
+        assert!(app.dialog.is_none());
+        assert!(app.status.as_ref().is_some_and(|(_, bad)| *bad));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
