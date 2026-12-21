@@ -344,5 +344,15 @@
   "Saved %n links": {
     "one": "%n enlace guardado",
     "other": "%n enlaces guardados"
+  },
+  "Zoom in": "Acercar",
+  "Zoom out": "Alejar",
+  "Reset zoom": "Restablecer zoom",
+  "Details view": "Vista de detalles",
+  "Icons view": "Vista de iconos",
+  "Columns view": "Vista de columnas",
+  "%n line of your keybindings file was ignored": {
+    "one": "%n línea de tu archivo de atajos fue ignorada",
+    "other": "%n líneas de tu archivo de atajos fueron ignoradas"
   }
 }

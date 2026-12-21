@@ -211,7 +211,7 @@ Press `?` in the app for this list.
 | Ctrl+Z / Ctrl+Shift+Z | Undo, redo (move, copy, rename, new folder or file, delete to trash) |
 | Ctrl+A | Select all |
 | Ctrl+H | Show hidden files |
-| Ctrl+1 / Ctrl+2 | Details or icons |
+| Ctrl+1 / Ctrl+2 / Ctrl+3 | Details, icons or columns |
 | Ctrl+Wheel, Ctrl++ / Ctrl+- | Zoom the current view |
 | Ctrl+0 | Reset zoom |
 | Ctrl+T / Ctrl+W | New tab, close the current one (Ctrl+Tab / Ctrl+Shift+Tab switch) |
@@ -219,12 +219,36 @@ Press `?` in the app for this list.
 | F4 | Open a terminal here (Alt+X too) |
 | F5 | Refresh |
 | Alt+Enter | Properties |
-| ? | Keyboard shortcuts |
+| ? / F1 | Keyboard shortcuts |
 | Ctrl+S | Save (text editor) |
 | Esc / Ctrl+W | Close the text editor |
 | Ctrl+F, Enter / Shift+Enter, F3 | Find in the text editor, next / previous match |
 | Ctrl+E | Markdown preview or source |
 | Ctrl+Q | Quit (asks first if there are unsaved changes) |
+
+### Custom keys
+
+Most of the table above is read from `~/.config/ferry/keys.toml` at startup — one
+`"action" = "chord"` line per binding, chords written like `ctrl+shift+f`, `alt+left` or
+`f2` (modifiers `ctrl`, `shift`, `alt`, any case). Lines Ferry can't use are skipped with a
+warning in the status bar; a missing file just means the defaults. For example:
+
+```toml
+[keys]
+"trash" = "shift+del"
+"open" = "ctrl+o"
+```
+
+The actions are `up`, `back`, `forward`, `home`, `open`, `properties`, `rename`, `trash`,
+`delete`, `terminal`, `split`, `switch_pane`, `refresh`, `select_all`, `hidden`, `bookmark`,
+`new_file`, `new_folder`, `copy_path`, `zoom_in`, `zoom_out`, `zoom_reset`, `view_details`,
+`view_grid`, `view_columns` and `help`; the keys are the letters `a c d f h i l n o u x`,
+`f1`–`f6`, `num0`–`num3`, the arrows, `home`, `end`, `pageup`, `pagedown`, `enter`, `space`,
+`esc`, `backspace`, `del`, `tab`, `plus` and `minus`. The `?` help overlay always shows the
+chords as they are actually bound.
+
+Ctrl+Q, Ctrl+L, Ctrl+F, Ctrl+Shift+F, Ctrl+T / Ctrl+W / Ctrl+Tab and Ctrl+Z / Ctrl+Shift+Z
+stay hard-wired so they always work.
 
 ## Files Ferry reads and writes
 
@@ -238,6 +262,7 @@ Press `?` in the app for this list.
 | `~/.cache/thumbnails/` | Shared preview cache, per the freedesktop spec (read and written) |
 | `~/.config/ferry/settings.json` | View, zoom, sorting, hidden files, folder monitoring (`"monitor": false` turns it off), size and transparency when set by hand (written) |
 | `~/.config/ferry/actions/*.action` | Custom right-click menu actions (read) |
+| `~/.config/ferry/keys.toml` | Your keybindings (read; when absent, the defaults apply) |
 | `/proc/mounts`, `/etc/fstab` | Mounted drives and network shares (read) |
 
 Ferry never changes Omarchy's or Hyprland's configuration.
@@ -249,7 +274,6 @@ single JSON file; see [CONTRIBUTING.md](CONTRIBUTING.md#translations).
 
 ## Known limitations
 
-- Dropping files *into* Ferry from other apps isn't supported yet.
 - Open tabs and the split view aren't restored when Ferry restarts, and undo history lasts one
   session.
 - Right-to-left languages aren't laid out right to left yet.

@@ -30,6 +30,10 @@ All notable changes to Ferry are documented here. The format follows
   are copied in without ever overwriting, text opens the new-file dialog filled with it, and
   links are saved as shortcut files (the address is written down, never fetched). The list is
   tinted while a drag hovers over it.
+- Rebindable keyboard shortcuts: `~/.config/ferry/keys.toml` maps `"action" = "chord"` lines onto
+  the default bindings (navigation, file operations, views, zoom, help), unreadable lines are
+  skipped with a warning in the status bar, and the `?` overlay always shows the chords as they
+  are bound. Ctrl+Q, Ctrl+L, Ctrl+F, Ctrl+Shift+F, the tab and undo chords stay hard-wired.
 
 ### Changed
 

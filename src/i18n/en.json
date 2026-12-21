@@ -70,5 +70,9 @@
   "Saved %n links": {
     "one": "%n link saved",
     "other": "%n links saved"
+  },
+  "%n line of your keybindings file was ignored": {
+    "one": "%n line of your keybindings file was ignored",
+    "other": "%n lines of your keybindings file were ignored"
   }
 }

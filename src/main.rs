@@ -11,6 +11,7 @@ mod files;
 mod highlight;
 mod i18n;
 mod imager;
+mod keys;
 mod markdown;
 mod openwith;
 mod portal;

@@ -17,6 +17,7 @@ use crate::actions;
 use crate::devices::{self, Device};
 use crate::files::{self, Entry, Kind, SortKey};
 use crate::i18n::{self, tr, trn};
+use crate::keys;
 use crate::search;
 use crate::theme::{Palette, Theme};
 
@@ -574,6 +575,8 @@ pub struct App {
     /// Where settings are kept, and what was last written there; tests run without one.
     settings_file: Option<PathBuf>,
     saved_settings: String,
+    /// The rebindable actions after `~/.config/ferry/keys.toml` was applied.
+    keys: keys::KeyMap,
     editor: Option<crate::editor::Editor>,
     /// Which pane the open editor came from, so closing it refreshes that one.
     editor_pane: PaneId,
@@ -679,6 +682,7 @@ impl App {
             anim_switched: None,
             settings_file: None,
             saved_settings: String::new(),
+            keys: keys::KeyMap::new(),
             editor: None,
             editor_pane: PaneId::Tab(0),
             dialog_pane: PaneId::Tab(0),
@@ -740,8 +744,28 @@ impl App {
             self.go(self.cwd.clone(), None, false);
         }
         self.saved_settings = self.settings_json();
-        self.settings_file = Some(file);
+        // Keybindings sit beside the settings they belong to.
+        self.settings_file = Some(file.clone());
+        let keys_file = file.with_file_name("keys.toml");
+        self.apply_keymap(&keys_file);
         self
+    }
+
+    fn apply_keymap(&mut self, file: &Path) {
+        let mut keys = keys::KeyMap::new();
+        if let Ok(text) = std::fs::read_to_string(file) {
+            keys.apply_toml(&text);
+        }
+        self.apply_keys(keys)
+    }
+
+    fn apply_keys(&mut self, keys: keys::KeyMap) {
+        let count = keys.warnings.len();
+        if count > 0 {
+            let message = trn("%n line of your keybindings file was ignored", count);
+            self.error(format!("{message}: {}", keys.warnings.join("; ")));
+        }
+        self.keys = keys;
     }
 
     // Saved through f64, so 0.65 is written as 0.65 rather than as f32 noise.
@@ -3364,6 +3388,22 @@ impl App {
     }
 
     fn key(&mut self, key: Key, m: Modifiers, now: f64) {
+        // Rebindable chords are looked up in the key map first: keys.toml decides them,
+        // so no arm below may shadow one. A chord with no binding — a plain arrow, a
+        // letter — falls through to the structural keys.
+        if let Some(key_id) = keys::from_egui(key) {
+            let bound = self
+                .keys
+                .bindings
+                .iter()
+                .find(|b| b.chord.matches(key_id, m.command, m.shift, m.alt))
+                .map(|b| b.id);
+            if let Some(id) = bound {
+                let action = self.binding_action(id);
+                self.pending.extend(action);
+                return;
+            }
+        }
         let cols = self.columns() as isize;
         let vertical = if self.mode == ViewMode::Grid { cols } else { 1 };
         let page = ((self.viewport.1
@@ -3375,10 +3415,6 @@ impl App {
             .max(1)
             * vertical;
         let action = match key {
-            Key::ArrowLeft if m.alt => Some(Action::Back),
-            Key::ArrowRight if m.alt => Some(Action::Forward),
-            Key::ArrowUp if m.alt => Some(Action::Up),
-            Key::Home if m.alt => Some(Action::Go(files::home())),
             // In the columns view the arrows walk along the chain, not down a column.
             Key::ArrowDown if self.mode == ViewMode::Columns => return self.step_column(1, m),
             Key::ArrowDown => return self.move_cursor(vertical, m),
@@ -3398,69 +3434,8 @@ impl App {
             Key::PageUp => return self.move_cursor(-page, m),
             Key::Home => return self.move_cursor(isize::MIN / 2, m),
             Key::End => return self.move_cursor(isize::MAX / 2, m),
-            Key::Enter if m.alt => {
-                let targets = self.targets();
-                Some(Action::Properties(if targets.is_empty() {
-                    vec![self.cwd.clone()]
-                } else {
-                    targets
-                }))
-            }
-            Key::Enter => Some(Action::Open),
             // Space opens, unless it is part of a name being typed to jump to it.
             Key::Space if self.jump.0.is_empty() || now - self.jump.1 > 1.0 => Some(Action::Open),
-            Key::Backspace => Some(Action::Back),
-            Key::F1 => {
-                self.open_dialog(Dialog::Help);
-                None
-            }
-            // F2 renames one file directly; with several selected it opens the bulk dialog.
-            Key::F2 => {
-                let targets = self.targets();
-                match targets.as_slice() {
-                    [_one] => Some(Action::AskRename),
-                    many if !many.is_empty() => Some(Action::AskBulkRename(targets)),
-                    _ => None,
-                }
-            }
-            Key::F3 => Some(Action::ToggleSplit),
-            Key::F4 => Some(Action::Terminal),
-            Key::F6 => Some(Action::SwitchPane),
-            // Alt+X opens a terminal too, for people who reach it from the tab strip.
-            Key::X if m.alt => Some(Action::Terminal),
-            Key::F5 => Some(Action::Refresh),
-            Key::Delete if m.shift => Some(Action::AskDelete),
-            Key::Delete => Some(Action::Trash),
-            Key::A if m.command => Some(Action::SelectAll),
-            Key::H if m.command => Some(Action::ToggleHidden),
-            Key::D if m.command => Some(Action::AddPlaces(self.place_targets())),
-            Key::N if m.command && m.alt => Some(Action::AskNewFile),
-            Key::N if m.command && m.shift => Some(Action::AskNewFolder),
-            Key::C if m.command && m.alt => Some(Action::CopyPath),
-            Key::Plus | Key::Equals if m.command => {
-                self.zoom_by(1.25);
-                None
-            }
-            Key::Minus if m.command => {
-                self.zoom_by(0.8);
-                None
-            }
-            Key::Num0 if m.command => {
-                self.zoom_by(0.0);
-                None
-            }
-            Key::Num1 if m.command => {
-                self.mode = ViewMode::Details;
-                None
-            }
-            Key::Num2 if m.command => {
-                self.mode = ViewMode::Grid;
-                None
-            }
-            Key::Num3 if m.command => {
-                self.mode = ViewMode::Columns;
-                None
-            }
             Key::Escape => {
                 if !self.filter.is_empty() {
                     self.filter.clear();
@@ -3474,6 +3449,76 @@ impl App {
             _ => None,
         };
         self.pending.extend(action);
+    }
+
+    /// The action a rebindable chord stands for. None when the binding only mutates
+    /// state (zoom, view mode, the help overlay).
+    fn binding_action(&mut self, id: &str) -> Option<Action> {
+        match id {
+            "up" => Some(Action::Up),
+            "back" => Some(Action::Back),
+            "forward" => Some(Action::Forward),
+            "home" => Some(Action::Go(files::home())),
+            "open" => Some(Action::Open),
+            "properties" => {
+                let targets = self.targets();
+                Some(Action::Properties(if targets.is_empty() {
+                    vec![self.cwd.clone()]
+                } else {
+                    targets
+                }))
+            }
+            // F2 renames one file directly; with several selected it opens the bulk dialog.
+            "rename" => {
+                let targets = self.targets();
+                match targets.as_slice() {
+                    [_one] => Some(Action::AskRename),
+                    many if !many.is_empty() => Some(Action::AskBulkRename(targets)),
+                    _ => None,
+                }
+            }
+            "trash" => Some(Action::Trash),
+            "delete" => Some(Action::AskDelete),
+            "terminal" | "terminal_alt" => Some(Action::Terminal),
+            "split" => Some(Action::ToggleSplit),
+            "switch_pane" => Some(Action::SwitchPane),
+            "refresh" => Some(Action::Refresh),
+            "select_all" => Some(Action::SelectAll),
+            "hidden" => Some(Action::ToggleHidden),
+            "bookmark" => Some(Action::AddPlaces(self.place_targets())),
+            "new_file" => Some(Action::AskNewFile),
+            "new_folder" => Some(Action::AskNewFolder),
+            "copy_path" => Some(Action::CopyPath),
+            "zoom_in" => {
+                self.zoom_by(1.25);
+                None
+            }
+            "zoom_out" => {
+                self.zoom_by(0.8);
+                None
+            }
+            "zoom_reset" => {
+                self.zoom_by(0.0);
+                None
+            }
+            "view_details" => {
+                self.mode = ViewMode::Details;
+                None
+            }
+            "view_grid" => {
+                self.mode = ViewMode::Grid;
+                None
+            }
+            "view_columns" => {
+                self.mode = ViewMode::Columns;
+                None
+            }
+            "help" => {
+                self.open_dialog(Dialog::Help);
+                None
+            }
+            _ => None,
+        }
     }
 
     fn columns(&self) -> usize {
@@ -5333,7 +5378,7 @@ impl App {
                         confirm = enter;
                     }
                     Dialog::Help => {
-                        help(ui, &p);
+                        help(ui, &self.keys, &p);
                         close |= enter;
                     }
                     Dialog::Unsaved { quit } => {
@@ -7033,7 +7078,7 @@ fn icon_toggle(ui: &mut Ui, icon: char, on: bool, tip: &str) -> egui::Response {
     .on_hover_text(tip)
 }
 
-fn help(ui: &mut Ui, p: &Palette) {
+fn help(ui: &mut Ui, keys: &keys::KeyMap, p: &Palette) {
     ui.label(
         RichText::new(tr("Keyboard shortcuts"))
             .size(16.0)
@@ -7044,38 +7089,25 @@ fn help(ui: &mut Ui, p: &Palette) {
         .num_columns(2)
         .spacing(vec2(24.0, 5.0))
         .show(ui, |ui| {
-            for (keys, what) in [
-                ("Enter / Space", "Open"),
-                ("Backspace / Alt+Left", "Back"),
-                ("Alt+Right", "Forward"),
-                ("Alt+Up", "Parent folder"),
-                ("Alt+Home", "Home folder"),
+            // The rebindable rows come from the key map itself, so help never drifts from
+            // keys.toml; then the chords that always work and the editor's own keys.
+            for (chord, what) in keys.help_rows() {
+                ui.label(RichText::new(chord).color(p.accent));
+                ui.label(RichText::new(tr(&what)).color(p.fg));
+                ui.end_row();
+            }
+            for (chords, what) in [
                 ("Ctrl+L", "Edit the path"),
                 ("Ctrl+F", "Filter"),
                 ("Ctrl+Shift+F", "Search in subfolders"),
                 ("a–z", "Jump to a name"),
                 ("Ctrl+C / Ctrl+X / Ctrl+V", "Copy, cut, paste"),
                 ("Ctrl+Z / Ctrl+Shift+Z", "Undo / Redo"),
-                ("Ctrl+Alt+C", "Copy Path"),
-                ("F2", "Rename"),
-                ("Del", "Move to Trash"),
-                ("Shift+Del", "Delete permanently"),
-                ("Ctrl+Shift+N", "New Folder"),
-                ("Ctrl+Alt+N", "New Text File"),
-                ("Ctrl+D", "Add to Bookmarks"),
-                ("Ctrl+A", "Select All"),
-                ("Ctrl+H", "Hidden files"),
-                ("Ctrl+1 / Ctrl+2", "Details or icons"),
-                ("Ctrl+Wheel / Ctrl+± / Ctrl+0", "Zoom"),
                 ("Ctrl+T", &tr("New Tab")),
                 ("Ctrl+W", &tr("Close Tab")),
                 ("Ctrl+Tab", &tr("Next Tab")),
                 ("Ctrl+Shift+Tab", &tr("Previous Tab")),
-                ("F3", &tr("Toggle Split View")),
-                ("F6", &tr("Switch Pane")),
-                ("F4 / Alt+X", "Open Terminal Here"),
-                ("F5", "Refresh"),
-                ("Alt+Enter", "Properties"),
+                ("Ctrl+Wheel / Ctrl+± / Ctrl+0", "Zoom"),
                 ("Ctrl+S", "Save (in the text editor)"),
                 ("Esc / Ctrl+W", "Close the text editor"),
                 ("Ctrl+F / F3", "Find in the text editor"),
@@ -7083,7 +7115,7 @@ fn help(ui: &mut Ui, p: &Palette) {
                 ("?", "Keyboard shortcuts"),
                 ("Ctrl+Q", "Quit"),
             ] {
-                ui.label(RichText::new(keys).color(p.accent));
+                ui.label(RichText::new(chords).color(p.accent));
                 ui.label(RichText::new(tr(what)).color(p.fg));
                 ui.end_row();
             }
@@ -8953,6 +8985,131 @@ mod drop_tests {
         assert_eq!(
             std::fs::read_to_string(dir.join("page.url")).unwrap(),
             "[InternetShortcut]\nURL=https://example.org/page\n"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod keymap_tests {
+    use super::*;
+    use crate::keys::KeyId;
+    use egui::{Key, Modifiers, Pos2, RawInput, Rect, vec2};
+
+    fn frame(ctx: &egui::Context, app: &mut App, events: Vec<Event>) {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 600.0))),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            app.poll(ui.ctx());
+            app.draw(ui);
+        });
+        out.textures_delta.clear();
+    }
+
+    fn settle(ctx: &egui::Context, app: &mut App) {
+        for _ in 0..30 {
+            std::thread::sleep(Duration::from_millis(10));
+            frame(ctx, app, vec![]);
+        }
+    }
+
+    fn chord(key: Key, m: Modifiers) -> Vec<Event> {
+        vec![Event::Key {
+            key,
+            pressed: true,
+            modifiers: m,
+            physical_key: Some(key),
+            repeat: false,
+        }]
+    }
+
+    #[test]
+    fn a_rebound_chord_navigates() {
+        let dir = std::env::temp_dir().join(format!("ferry-keys-app-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("inner")).unwrap();
+        // keys.toml is read from beside the settings file.
+        let settings = dir.join("settings.json");
+        std::fs::write(&settings, "{}").unwrap();
+        let keys_file = dir.join("keys.toml");
+        std::fs::write(&keys_file, "[keys]\n\"up\" = \"ctrl+u\"\n").unwrap();
+
+        let ctx = egui::Context::default();
+        // The app opens inside "inner", so going "up" lands in dir.
+        let mut app = App::new(&ctx, dir.join("inner"), None).with_settings(settings.clone());
+        settle(&ctx, &mut app);
+        assert!(
+            app.keys
+                .chord("up")
+                .is_some_and(|c| c.ctrl && c.key == KeyId::U),
+            "keys.toml was applied"
+        );
+
+        // Ctrl+U is now "parent folder"; before the rebind Alt+Up was.
+        frame(
+            &ctx,
+            &mut app,
+            chord(
+                Key::U,
+                Modifiers {
+                    command: true,
+                    ..Modifiers::default()
+                },
+            ),
+        );
+        settle(&ctx, &mut app);
+        assert_eq!(app.cwd, dir, "Ctrl+U went up to the parent");
+
+        // Alt+Up no longer navigates.
+        frame(
+            &ctx,
+            &mut app,
+            chord(
+                Key::ArrowUp,
+                Modifiers {
+                    alt: true,
+                    ..Modifiers::default()
+                },
+            ),
+        );
+        settle(&ctx, &mut app);
+        assert_eq!(app.cwd, dir, "Alt+Up is no longer bound");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        let _ = std::fs::remove_file(&keys_file);
+    }
+
+    #[test]
+    fn a_bad_keys_file_warns_but_keeps_working() {
+        let dir = std::env::temp_dir().join(format!("ferry-keys-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let keys_file = dir.join("keys.toml");
+        std::fs::write(&keys_file, "\"nope\" = \"f9\"\n").unwrap();
+        let settings = dir.join("settings.json");
+        std::fs::write(
+            &settings,
+            serde_json::to_string(&serde_json::json!({})).unwrap(),
+        )
+        .unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, dir.clone(), None).with_settings(settings);
+        settle(&ctx, &mut app);
+        assert!(
+            app.keys
+                .warnings
+                .iter()
+                .any(|w| w.contains("unknown action")),
+            "the bad line warned: {:?}",
+            app.keys.warnings
+        );
+        assert!(
+            app.keys.chord("open").is_some(),
+            "the defaults still answer"
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
