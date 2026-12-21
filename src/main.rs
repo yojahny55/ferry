@@ -10,6 +10,7 @@ mod editor;
 mod files;
 mod highlight;
 mod i18n;
+mod imager;
 mod markdown;
 mod openwith;
 mod portal;

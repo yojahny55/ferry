@@ -178,7 +178,8 @@ Ferry uses tools Omarchy already ships: `gio` (trash), `xdg-open` (opening files
 `coreutils` (`cp`, `mv`), `bsdtar` (archives), `lsblk`, and `udisksctl` and `gdbus` (mounting, ejecting and
 formatting drives through UDisks; formatting asks for your password through the desktop's
 polkit agent). Formatting offers the filesystems whose `mkfs` is installed (`exfatprogs`,
-`dosfstools`, `e2fsprogs`, `ntfs-3g`). Optional: `xdg-terminal-exec` for *Open Terminal Here*, and the
+`dosfstools`, `e2fsprogs`, `ntfs-3g`). Writing a disk image (*Write to device…*) uses `dd`,
+`sha256sum` and `pkexec` for its password. Optional: `xdg-terminal-exec` for *Open Terminal Here*, and the
 thumbnailers in `/usr/share/thumbnailers` (glycin, ffmpegthumbnailer, papers…) for previews.
 
 ## Keyboard shortcuts

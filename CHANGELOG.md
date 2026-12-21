@@ -23,6 +23,9 @@ All notable changes to Ferry are documented here. The format follows
   animation when it is a GIF or an animated WebP; everything else keeps its static thumbnail.
 - Locked LUKS drives show in the sidebar with a lock icon; clicking one (or choosing "Unlock…")
   asks for the passphrase and unlocks it through udisksctl.
+- "Write to device…" for ISO and IMG files: pick a USB stick or disk, type its name to confirm,
+  and Ferry writes the image with `dd`, verifies it by checksum, and refuses the disk that runs
+  the system.
 
 ### Changed
 

@@ -92,6 +92,14 @@ enum Dialog {
         cursor: usize,
         always: bool,
     },
+    /// Writing a disk image to a whole disk: the candidate disks with their refusal reasons,
+    /// the highlighted one, and the disk's name the user types to confirm.
+    AskWrite {
+        image: PathBuf,
+        disks: Vec<(Device, Option<String>)>,
+        cursor: usize,
+        typed: String,
+    },
 }
 
 /// What to do once the editor's save finishes.
@@ -173,6 +181,8 @@ enum Action {
     OpenExternal(PathBuf),
     /// Pick which installed app opens a file.
     OpenWith(PathBuf),
+    /// Write a disk image (ISO, IMG) to a whole disk; carries the image's path.
+    AskWrite(PathBuf),
     CloseEditor,
     /// Save the editor; `true` overwrites changes made on disk since it was opened.
     SaveEditor(bool),
@@ -278,6 +288,11 @@ enum Loaded {
     Apps {
         path: PathBuf,
         result: Result<(String, Vec<crate::openwith::App>), String>,
+    },
+    /// The candidate disks for writing an image, each with its refusal reason, for AskWrite.
+    WriteDisks {
+        path: PathBuf,
+        disks: Vec<(Device, Option<String>)>,
     },
     /// Extraction finished, with what it made.
     Extracted(Result<Vec<PathBuf>, String>),
@@ -3139,6 +3154,27 @@ impl App {
                     ctx.request_repaint();
                 });
             }
+            Action::AskWrite(path) => {
+                self.open_dialog(Dialog::AskWrite {
+                    image: path.clone(),
+                    disks: Vec::new(),
+                    cursor: 0,
+                    typed: String::new(),
+                });
+                // The candidates come from lsblk, findmnt and the drive scan — all processes,
+                // so they're gathered off the UI thread.
+                let (tx, ctx) = (self.load_tx.clone(), self.ctx.clone());
+                std::thread::spawn(move || {
+                    let disks = crate::imager::candidates(
+                        &devices::scan(),
+                        &crate::imager::mounts(),
+                        &crate::imager::root_fs(),
+                        &crate::imager::boot_disk(),
+                    );
+                    let _ = tx.send(Loaded::WriteDisks { path, disks });
+                    ctx.request_repaint();
+                });
+            }
             Action::CloseEditor => self.request_close_editor(),
             Action::SaveEditor(force) => self.save_editor(force),
             Action::RemovePlace(path) => {
@@ -4767,6 +4803,12 @@ impl App {
                 Action::OpenWith(self.targets().first().cloned().unwrap_or_default()),
                 single && !is_dir,
             ),
+            (
+                tr("Write to device…"),
+                "",
+                Action::AskWrite(self.targets().first().cloned().unwrap_or_default()),
+                single && !is_dir && crate::imager::is_disk_image(&self.targets()[0]),
+            ),
             (tr("Cut"), "Ctrl+X", Action::Cut, true),
             (tr("Copy"), "Ctrl+C", Action::Copy, true),
             (tr("Copy Path"), "Ctrl+Alt+C", Action::CopyPath, true),
@@ -4969,6 +5011,7 @@ impl App {
                     Dialog::Compress { .. } => Some(tr("Compress")),
                     Dialog::Unlock { .. } => Some(tr("Unlock")),
                     Dialog::OpenWith { .. } => Some(tr("Open With")),
+                    Dialog::AskWrite { .. } => Some(tr("Write to device")),
                     _ => None,
                 };
                 if let Some(title) = title {
@@ -5344,6 +5387,90 @@ impl App {
                             }
                         });
                     }
+                    Dialog::AskWrite {
+                        image,
+                        disks,
+                        cursor,
+                        typed,
+                    } => {
+                        let name = image.file_name().unwrap_or_default().to_string_lossy();
+                        ui.label(RichText::new(name.as_ref()).size(16.0).color(p.bright));
+                        ui.add_space(4.0);
+                        // The disk name to type, from the highlighted row; empty while the
+                        // scan is still running or nothing can be written to.
+                        let mut want = String::new();
+                        if disks.is_empty() {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(RichText::new(tr("Looking for devices…")).color(p.dim));
+                            });
+                        } else {
+                            // A few rows at a time, or the list would outgrow the window.
+                            let height = f32::min(disks.len() as f32, 6.0) * 28.0;
+                            egui::ScrollArea::vertical()
+                                .max_height(height)
+                                .show(ui, |ui| {
+                                    for (i, (device, why)) in disks.iter().enumerate() {
+                                        // Refused disks show dim, with the reason under them;
+                                        // only the writable ones can be picked.
+                                        if let Some(why) = why {
+                                            ui.label(
+                                                RichText::new(device.summary())
+                                                    .color(p.dim)
+                                                    .size(14.0),
+                                            );
+                                            ui.label(
+                                                RichText::new(why.as_str())
+                                                    .color(p.red)
+                                                    .size(12.0),
+                                            );
+                                        } else if ui
+                                            .selectable_label(i == *cursor, device.summary())
+                                            .clicked()
+                                        {
+                                            *cursor = i;
+                                        }
+                                    }
+                                });
+                            if let Some((device, None)) = disks.get(*cursor) {
+                                want = device
+                                    .block
+                                    .as_deref()
+                                    .map(|b| b.rsplit('/').next().unwrap_or(b).to_string())
+                                    .unwrap_or_default();
+                            }
+                        }
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(tr("Everything on it will be erased. This can't be undone."))
+                                .color(p.red),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(tr("Type %1 to confirm").replace("%1", &want));
+                            let edit = ui.add(
+                                TextEdit::singleline(typed)
+                                    .desired_width(120.0)
+                                    .margin(Margin::symmetric(8, 5)),
+                            );
+                            edit.request_focus();
+                        });
+                        // Writing needs the disk's own name typed beside the click: a stray
+                        // Enter must never put an image on a disk.
+                        let ready = !want.is_empty() && typed.trim() == want;
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let write = egui::Button::new(
+                                RichText::new(tr("Write")).color(crate::theme::on(p.red)),
+                            )
+                            .fill(p.red);
+                            if ui.add_enabled(ready, write).clicked() || (enter && ready) {
+                                confirm = true;
+                            }
+                            if ui.button(tr("Cancel")).clicked() {
+                                close = true;
+                            }
+                        });
+                    }
                 }
                 if !matches!(
                     dialog,
@@ -5352,6 +5479,7 @@ impl App {
                         | Dialog::Extract { .. }
                         | Dialog::Properties(_)
                         | Dialog::OpenWith { .. }
+                        | Dialog::AskWrite { .. }
                         | Dialog::BulkRename { .. }
                 ) {
                     ui.add_space(10.0);
@@ -5631,6 +5759,30 @@ impl App {
                     devices::unlock(&block, &pass).map(|_| tr("Unlocked %1").replace("%1", &name))
                 });
             }
+            Some(Dialog::AskWrite {
+                image,
+                disks,
+                cursor,
+                ..
+            }) => {
+                // The body only offers confirm on an unrefused disk whose name was typed,
+                // but the check stands here too: the dialog's data could be stale.
+                let Some((device, None)) = disks.get(cursor) else {
+                    return;
+                };
+                let Some(block) = device.block.clone() else {
+                    return;
+                };
+                self.job(
+                    tr("Writing %1 to %2…")
+                        .replace(
+                            "%1",
+                            &image.file_name().unwrap_or_default().to_string_lossy(),
+                        )
+                        .replace("%2", &block),
+                    move || crate::imager::write(&image, &block),
+                );
+            }
             Some(Dialog::OpenWith {
                 path,
                 result: Some(Ok((mime, apps))),
@@ -5860,6 +6012,18 @@ impl App {
                         && waiting.is_none()
                     {
                         *waiting = Some(result);
+                    }
+                }
+                Loaded::WriteDisks { path, disks } => {
+                    if let Some(Dialog::AskWrite {
+                        image: shown,
+                        disks: waiting,
+                        ..
+                    }) = &mut self.dialog
+                        && *shown == path
+                        && waiting.is_empty()
+                    {
+                        *waiting = disks;
                     }
                 }
                 Loaded::Devices(list) => {
@@ -8084,6 +8248,90 @@ mod openwith_tests {
                 result: Some(Err(_)),
                 ..
             })
+        ));
+
+        app.dialog = None;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn write_dialog_lists_disks_and_refuses_the_system_disk() {
+        let dir = std::env::temp_dir().join(format!("ferry-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("arch.iso");
+        std::fs::write(&image, "x").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, dir.clone(), None);
+        settle(&ctx, &mut app);
+
+        app.apply(Action::AskWrite(image.clone()));
+        settle(&ctx, &mut app);
+        assert!(
+            matches!(&app.dialog, Some(Dialog::AskWrite { image: p, .. }) if p == &image),
+            "the dialog opened for the image"
+        );
+
+        // Inject the candidates: which disks the machine has isn't under test. Assigned
+        // directly, so the real scan's answer — whenever it lands — can't clobber them:
+        // the guard only fills a dialog that is still waiting.
+        let stick = Device {
+            name: "TEST".into(),
+            kind: devices::Kind::Usb,
+            mount: None,
+            block: Some("/dev/sdb".into()),
+            disk: None,
+            fstype: String::new(),
+            size: 16_000_000_000,
+            used: None,
+            detail: String::new(),
+            removable: true,
+        };
+        let system = Device {
+            name: "SYSTEM".into(),
+            kind: devices::Kind::Drive,
+            mount: None,
+            block: Some("/dev/sda".into()),
+            disk: None,
+            fstype: String::new(),
+            size: 500_000_000_000,
+            used: None,
+            detail: String::new(),
+            removable: false,
+        };
+        if let Some(Dialog::AskWrite { disks, .. }) = &mut app.dialog {
+            *disks = vec![
+                (stick.clone(), None),
+                (system, Some("This disk runs the system.".into())),
+            ];
+        }
+        settle(&ctx, &mut app);
+
+        // Confirming on a refused disk starts nothing: the dialog is consumed, no job runs.
+        if let Some(Dialog::AskWrite { cursor, .. }) = &mut app.dialog {
+            *cursor = 1;
+        }
+        app.confirm();
+        assert!(app.dialog.is_none(), "the refused confirm took the dialog");
+        assert_eq!(app.busy, 0, "and started no job");
+
+        // A late answer for another image must not fill this dialog's slot.
+        app.dialog = Some(Dialog::AskWrite {
+            image: image.clone(),
+            disks: vec![(stick, None)],
+            cursor: 0,
+            typed: String::new(),
+        });
+        app.load_tx
+            .send(Loaded::WriteDisks {
+                path: dir.join("other.iso"),
+                disks: vec![],
+            })
+            .unwrap();
+        settle(&ctx, &mut app);
+        assert!(matches!(
+            &app.dialog,
+            Some(Dialog::AskWrite { disks, .. }) if disks.len() == 1
         ));
 
         app.dialog = None;
