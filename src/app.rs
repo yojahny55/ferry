@@ -59,6 +59,12 @@ enum Dialog {
         fs: usize,
         label: String,
     },
+    /// Unlocking a LUKS drive: its passphrase, typed here because udisksctl only reads it
+    /// from a keyfile or terminal, never stdin.
+    Unlock {
+        device: Device,
+        pass: String,
+    },
     /// Opening an archive: what's inside (read in the background), and where to put it.
     Extract {
         path: PathBuf,
@@ -121,6 +127,8 @@ enum Action {
     Reveal(PathBuf),
     /// Open a drive, mounting it first if it isn't.
     OpenDevice(Device),
+    /// Ask for a locked LUKS drive's passphrase, then unlock it.
+    AskUnlock(Device),
     Unmount(Device),
     Eject(Device),
     AskFormat(Device),
@@ -2962,21 +2970,35 @@ impl App {
                     self.open_file(path);
                 }
             }
-            Action::OpenDevice(d) => match (&d.mount, &d.block) {
-                (Some(path), _) => self.go(path.clone(), None, true),
-                (None, Some(block)) if !d.fstype.is_empty() => {
-                    self.busy += 1;
-                    self.status = Some((tr("Mounting %1…").replace("%1", &d.name), false));
-                    let (tx, ctx, block) = (self.load_tx.clone(), self.ctx.clone(), block.clone());
-                    std::thread::spawn(move || {
-                        let _ = tx.send(Loaded::Mounted(devices::mount(&block)));
-                        ctx.request_repaint();
-                    });
+            Action::OpenDevice(d) => {
+                if d.kind == devices::Kind::Encrypted {
+                    // A locked container has nothing to mount; ask for its passphrase.
+                    self.pending.push(Action::AskUnlock(d));
+                    return;
                 }
-                _ => self.error(
-                    tr("%1 has no filesystem yet. Format it to use it.").replace("%1", &d.name),
-                ),
-            },
+                match (&d.mount, &d.block) {
+                    (Some(path), _) => self.go(path.clone(), None, true),
+                    (None, Some(block)) if !d.fstype.is_empty() => {
+                        self.busy += 1;
+                        self.status = Some((tr("Mounting %1…").replace("%1", &d.name), false));
+                        let (tx, ctx, block) =
+                            (self.load_tx.clone(), self.ctx.clone(), block.clone());
+                        std::thread::spawn(move || {
+                            let _ = tx.send(Loaded::Mounted(devices::mount(&block)));
+                            ctx.request_repaint();
+                        });
+                    }
+                    _ => self.error(
+                        tr("%1 has no filesystem yet. Format it to use it.").replace("%1", &d.name),
+                    ),
+                }
+            }
+            Action::AskUnlock(d) => {
+                self.open_dialog(Dialog::Unlock {
+                    device: d,
+                    pass: String::new(),
+                });
+            }
             Action::Unmount(d) => {
                 self.leave(&d);
                 let (name, block) = (d.name.clone(), d.block.clone().unwrap_or_default());
@@ -3879,7 +3901,7 @@ impl App {
             FontId::proportional(15.0),
             if current { p.accent } else { p.dim },
         );
-        let can_eject = d.removable && d.block.is_some();
+        let can_eject = d.removable && d.block.is_some() && d.kind != devices::Kind::Encrypted;
         let text_w = rect.width() - if can_eject { 72.0 } else { 48.0 };
         let galley = text_galley(ui, &d.name, 14.0, color, text_w, 1, false);
         ui.painter().galley(
@@ -3920,9 +3942,19 @@ impl App {
             }
         }
         if resp.clicked() && !ejected {
-            self.pending.push(Action::OpenDevice(d.clone()));
+            if d.kind == devices::Kind::Encrypted {
+                self.pending.push(Action::AskUnlock(d.clone()));
+            } else {
+                self.pending.push(Action::OpenDevice(d.clone()));
+            }
         }
         resp.context_menu(|ui| {
+            if d.kind == devices::Kind::Encrypted {
+                if ui.button(tr("Unlock…")).clicked() {
+                    self.pending.push(Action::AskUnlock(d.clone()));
+                }
+                return;
+            }
             if ui.button(tr("Open")).clicked() {
                 self.pending.push(Action::OpenDevice(d.clone()));
             }
@@ -4935,6 +4967,7 @@ impl App {
                     Dialog::NewFolder { .. } => Some(tr("New Folder")),
                     Dialog::NewFile { .. } => Some(tr("New Text File")),
                     Dialog::Compress { .. } => Some(tr("Compress")),
+                    Dialog::Unlock { .. } => Some(tr("Unlock")),
                     Dialog::OpenWith { .. } => Some(tr("Open With")),
                     _ => None,
                 };
@@ -5148,6 +5181,24 @@ impl App {
                                 .color(p.red),
                         );
                     }
+                    Dialog::Unlock { device, pass } => {
+                        ui.label(
+                            RichText::new(tr("Unlock %1").replace("%1", &device.name))
+                                .size(16.0)
+                                .color(p.bright),
+                        );
+                        ui.add_space(2.0);
+                        ui.label(RichText::new(device.summary()).color(p.dim).size(12.0));
+                        ui.add_space(8.0);
+                        let edit = ui.add(
+                            TextEdit::singleline(pass)
+                                .password(true)
+                                .desired_width(f32::INFINITY)
+                                .margin(Margin::symmetric(8, 6)),
+                        );
+                        edit.request_focus();
+                        confirm = enter;
+                    }
                     Dialog::Delete { paths } => {
                         ui.label(
                             RichText::new(trn("Permanently delete %n items?", paths.len()))
@@ -5311,6 +5362,7 @@ impl App {
                             Dialog::ChangedOnDisk => tr("Overwrite"),
                             Dialog::Format { .. } => tr("Format"),
                             Dialog::Compress { .. } => tr("Compress"),
+                            Dialog::Unlock { .. } => tr("Unlock"),
                             _ => tr("Delete"),
                         };
                         let fill = if matches!(
@@ -5568,6 +5620,15 @@ impl App {
                     }
                     devices::format(&block, fstype, &label)
                         .map(|_| tr("Formatted %1").replace("%1", &name))
+                });
+            }
+            Some(Dialog::Unlock { device, pass }) => {
+                let Some(block) = device.block.clone() else {
+                    return;
+                };
+                let name = device.name.clone();
+                self.job(tr("Unlocking %1…").replace("%1", &name), move || {
+                    devices::unlock(&block, &pass).map(|_| tr("Unlocked %1").replace("%1", &name))
                 });
             }
             Some(Dialog::OpenWith {
@@ -8278,6 +8339,54 @@ mod custom_action_tests {
         );
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod unlock_tests {
+    use super::*;
+
+    fn settle(ctx: &egui::Context, app: &mut App) {
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(10));
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.poll(ui.ctx());
+                app.draw(ui);
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn ask_unlock_opens_the_passphrase_dialog() {
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("ferry-unlock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new(&ctx, dir.clone(), None);
+        settle(&ctx, &mut app);
+        let device = devices::Device {
+            name: "DATA".into(),
+            kind: devices::Kind::Encrypted,
+            mount: None,
+            block: Some("/dev/sdb2".into()),
+            disk: Some("/dev/sdb".into()),
+            fstype: "crypto_LUKS".into(),
+            size: 16_000_000_000,
+            used: None,
+            detail: tr("Encrypted"),
+            removable: true,
+        };
+        app.apply(Action::AskUnlock(device));
+        settle(&ctx, &mut app);
+        match &app.dialog {
+            Some(Dialog::Unlock { device, pass }) => {
+                assert_eq!(device.name, "DATA");
+                assert_eq!(device.block.as_deref(), Some("/dev/sdb2"));
+                assert!(pass.is_empty(), "the field starts empty");
+            }
+            _ => panic!("expected the unlock dialog"),
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 

@@ -21,6 +21,8 @@ All notable changes to Ferry are documented here. The format follows
   placeholders for paths.
 - Animated previews: in the details view zoomed past 150%, the file under the cursor plays as an
   animation when it is a GIF or an animated WebP; everything else keeps its static thumbnail.
+- Locked LUKS drives show in the sidebar with a lock icon; clicking one (or choosing "Unlock…")
+  asks for the passphrase and unlocks it through udisksctl.
 
 ### Changed
 

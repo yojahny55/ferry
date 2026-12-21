@@ -19,6 +19,8 @@ pub enum Kind {
     /// A disk image attached as a loop device.
     Image,
     Network,
+    /// A LUKS container that hasn't been unlocked yet.
+    Encrypted,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -47,6 +49,7 @@ impl Device {
             Kind::Drive => '\u{f0a0}',
             Kind::Image => '\u{f1c0}',
             Kind::Network => '\u{f233}',
+            Kind::Encrypted => '\u{f023}',
         }
     }
 
@@ -95,14 +98,9 @@ const NETWORK_FS: &[&str] = &[
     "fuse.rclone",
     "9p",
 ];
-/// Filesystems that aren't files: encrypted containers, swap, RAID and LVM members.
-const NOT_FILES: &[&str] = &[
-    "crypto_LUKS",
-    "swap",
-    "LVM2_member",
-    "linux_raid_member",
-    "zfs_member",
-];
+/// Filesystems that aren't files: swap, RAID and LVM members. (LUKS containers are handled
+/// apart: they show as encrypted until unlocked.)
+const NOT_FILES: &[&str] = &["swap", "LVM2_member", "linux_raid_member", "zfs_member"];
 const MEDIA_DIRS: &[&str] = &["/run/media/", "/media/", "/mnt/"];
 
 fn str_of<'a>(v: &'a Value, key: &str) -> &'a str {
@@ -157,12 +155,29 @@ pub fn parse(lsblk: &str, mounts: &str, fstab: &str) -> Vec<Device> {
     }
     for (dev, parent) in &all {
         let path = str_of(dev, "path");
-        // A partition takes transport, hotplug and model from its disk.
-        let disk = parent
-            .as_deref()
-            .and_then(|pp| all.iter().find(|(d, _)| str_of(d, "path") == pp))
-            .map_or(*dev, |(d, _)| *d);
+        // A partition takes transport, hotplug and model from its disk; a LUKS cleartext
+        // child reaches the disk through its container, so walk up to the top ancestor.
+        let mut disk = *dev;
+        let mut up = parent.as_deref();
+        while let Some(pp) = up {
+            match all.iter().find(|(d, _)| str_of(d, "path") == pp) {
+                Some((d, p2)) => {
+                    disk = *d;
+                    up = p2.as_deref();
+                }
+                None => break,
+            }
+        }
         let has_parts = all.iter().any(|(_, pp)| pp.as_deref() == Some(path));
+        // An unlocked LUKS container's cleartext child carries the mount and shows in its
+        // place; listing the container too would only confuse.
+        if str_of(dev, "fstype") == "crypto_LUKS"
+            && all
+                .iter()
+                .any(|(c, p)| p.as_deref() == Some(path) && str_of(c, "type") == "crypt")
+        {
+            continue;
+        }
         block(dev, disk, has_parts, &mut out);
     }
     // Network shares: mounted now, or set up to mount on demand in fstab.
@@ -205,7 +220,9 @@ pub fn parse(lsblk: &str, mounts: &str, fstab: &str) -> Vec<Device> {
 fn block(dev: &Value, disk: &Value, has_parts: bool, out: &mut Vec<Device>) {
     let kind_s = str_of(dev, "type");
     let fstype = str_of(dev, "fstype");
-    if !matches!(kind_s, "part" | "disk" | "loop") || NOT_FILES.contains(&fstype) {
+    // "crypt" is a LUKS container's cleartext child: it shows once unlocked, in the
+    // container's place.
+    if !matches!(kind_s, "part" | "disk" | "loop" | "crypt") || NOT_FILES.contains(&fstype) {
         return;
     }
     // A disk with partitions shows as its partitions; one without, as itself.
@@ -227,6 +244,10 @@ fn block(dev: &Value, disk: &Value, has_parts: bool, out: &mut Vec<Device>) {
         .as_ref()
         .is_some_and(|m| MEDIA_DIRS.iter().any(|d| m.starts_with(d)));
     let loop_dev = kind_s == "loop" || str_of(disk, "type") == "loop";
+    // A locked LUKS container shows even when built in and unmounted — that's the drive
+    // the user came to unlock. An unlocked one never reaches here: its cleartext child
+    // was seen in the scan and the container was skipped for it.
+    let encrypted = fstype == "crypto_LUKS";
     let usb = str_of(disk, "tran") == "usb" || str_of(dev, "tran") == "usb";
     let plugged = usb
         || [dev, disk]
@@ -237,13 +258,14 @@ fn block(dev: &Value, disk: &Value, has_parts: bool, out: &mut Vec<Device>) {
             .any(|d| d.get("rm").and_then(Value::as_bool) == Some(true));
     // Built-in disks only show when mounted where removable media go; the system's own
     // partitions (/, /boot, /home) never do. Disk images show unless something else uses them.
-    let shown = if loop_dev {
-        !fstype.is_empty() && (mount.is_none() || in_media)
-    } else if plugged {
-        mount.is_none() || in_media
-    } else {
-        in_media
-    };
+    let shown = encrypted
+        || if loop_dev {
+            !fstype.is_empty() && (mount.is_none() || in_media)
+        } else if plugged {
+            mount.is_none() || in_media
+        } else {
+            in_media
+        };
     if !shown {
         return;
     }
@@ -264,7 +286,9 @@ fn block(dev: &Value, disk: &Value, has_parts: bool, out: &mut Vec<Device>) {
     let path = str_of(dev, "path").to_string();
     out.push(Device {
         name,
-        kind: if loop_dev {
+        kind: if encrypted {
+            Kind::Encrypted
+        } else if loop_dev {
             Kind::Image
         } else if usb {
             Kind::Usb
@@ -279,7 +303,7 @@ fn block(dev: &Value, disk: &Value, has_parts: bool, out: &mut Vec<Device>) {
         // The filesystem's own size when mounted, which is what free space is measured against.
         size: u64_of(dev, "fssize").filter(|&s| s > 0).unwrap_or(size),
         used: u64_of(dev, "fsused"),
-        detail: model,
+        detail: if encrypted { tr("Encrypted") } else { model },
         removable: plugged || loop_dev,
     });
 }
@@ -343,6 +367,37 @@ pub fn mount(block: &str) -> Result<PathBuf, String> {
 
 pub fn unmount(block: &str) -> Result<(), String> {
     udisks(&["unmount", "-b", block]).map(|_| ())
+}
+
+/// Unlocks a LUKS container with `pass`. udisksctl takes the passphrase only from the
+/// controlling terminal or a keyfile — never stdin — so it travels in a 0600 temp file
+/// that lives no longer than the call itself.
+pub fn unlock(block: &str, pass: &str) -> Result<String, String> {
+    let file = std::env::temp_dir().join(format!(
+        ".ferry-unlock-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&file)
+            .map_err(|e| tr("Could not prepare the unlock: %1").replace("%1", &e.to_string()))?;
+        f.write_all(pass.as_bytes())
+            .map_err(|e| tr("Could not prepare the unlock: %1").replace("%1", &e.to_string()))?;
+    }
+    let path = file.to_string_lossy().into_owned();
+    let out = udisks(&["unlock", "-b", block, "--key-file", &path]);
+    let _ = std::fs::remove_file(&file);
+    out
 }
 
 /// Unmounts, then powers the drive off (or detaches a disk image), so it can be unplugged.
@@ -455,14 +510,34 @@ mod tests {
             [
                 ("931.5 GiB", Kind::Usb),
                 ("STICK", Kind::Usb),
+                ("929.5 GiB", Kind::Encrypted),
                 ("64.0 MiB", Kind::Image),
                 ("nas", Kind::Network),
                 ("fedora", Kind::Network),
             ]
         );
+        // The locked LUKS partition shows even though it's built in and unmounted.
+        assert_eq!(d[2].block.as_deref(), Some("/dev/nvme0n1p2"));
+        assert_eq!(d[2].detail, tr("Encrypted"));
         // The mounted share keeps its live address; the sleeping one comes from fstab.
-        assert_eq!(d[3].detail, "192.168.0.15:/media/Data");
-        assert_eq!(d[4].mount, Some(PathBuf::from("/mnt/fedora")));
+        assert_eq!(d[4].detail, "192.168.0.15:/media/Data");
+        assert_eq!(d[5].mount, Some(PathBuf::from("/mnt/fedora")));
+    }
+
+    #[test]
+    fn unlocked_luks_shows_its_cleartext_child() {
+        // Once unlocked, the container is replaced by the crypt device carrying the mount.
+        let lsblk = r#"{"blockdevices": [
+          {"path":"/dev/sdb","type":"disk","size":16000000000,"rm":true,"hotplug":true,"tran":"usb",
+           "children":[{"path":"/dev/sdb2","type":"part","size":15999000000,"fstype":"crypto_LUKS","mountpoints":[],
+             "children":[{"path":"/dev/mapper/luks-ab12","type":"crypt","size":15998000000,"fstype":"ext4",
+               "fssize":15990000000,"fsused":1000000000,"label":"DATA","mountpoints":["/run/media/me/DATA"]}]}]}
+        ]}"#;
+        let d = parse(lsblk, "", "");
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert_eq!(d[0].kind, Kind::Usb);
+        assert_eq!(d[0].name, "DATA");
+        assert_eq!(d[0].block.as_deref(), Some("/dev/mapper/luks-ab12"));
     }
 
     #[test]
