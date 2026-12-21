@@ -369,6 +369,11 @@ pub fn unmount(block: &str) -> Result<(), String> {
     udisks(&["unmount", "-b", block]).map(|_| ())
 }
 
+/// Closes an unlocked LUKS container (the partition, not its /dev/mapper child).
+pub fn lock(block: &str) -> Result<(), String> {
+    udisks(&["lock", "-b", block]).map(|_| ())
+}
+
 /// Unlocks a LUKS container with `pass`. udisksctl takes the passphrase only from the
 /// controlling terminal or a keyfile — never stdin — so it travels in a 0600 temp file
 /// that lives no longer than the call itself.

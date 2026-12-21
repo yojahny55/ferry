@@ -3332,9 +3332,8 @@ impl App {
                 std::thread::spawn(move || {
                     let disks = crate::imager::candidates(
                         &devices::scan(),
-                        &crate::imager::mounts(),
-                        &crate::imager::root_fs(),
-                        &crate::imager::boot_disk(),
+                        &crate::imager::blocks(),
+                        crate::imager::stable_path,
                     );
                     let _ = tx.send(Loaded::WriteDisks { path, disks });
                     ctx.request_repaint();
@@ -6038,16 +6037,21 @@ impl App {
                 image,
                 disks,
                 cursor,
-                ..
+                typed,
             }) => {
                 // The body only offers confirm on an unrefused disk whose name was typed,
-                // but the check stands here too: the dialog's data could be stale.
+                // but the checks stand here too: Enter reaches this without the button.
                 let Some((device, None)) = disks.get(cursor) else {
                     return;
                 };
-                let Some(block) = device.block.clone() else {
+                let (Some(block), Some(stable)) = (device.block.clone(), device.disk.clone())
+                else {
                     return;
                 };
+                let want = block.rsplit('/').next().unwrap_or(&block);
+                if want.is_empty() || typed.trim() != want {
+                    return;
+                }
                 self.job(
                     tr("Writing %1 to %2…")
                         .replace(
@@ -6055,7 +6059,7 @@ impl App {
                             &image.file_name().unwrap_or_default().to_string_lossy(),
                         )
                         .replace("%2", &block),
-                    move || crate::imager::write(&image, &block),
+                    move || crate::imager::write(&image, &stable),
                 );
             }
             Some(Dialog::OpenWith {

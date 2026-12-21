@@ -21,204 +21,253 @@ pub fn is_disk_image(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// The refusal reason when this disk must not be written to, or None when it may. `mounts`
-/// lists (block, mountpoints) of every device, from lsblk; `root_fs` is the root filesystem's
-/// device, `boot` the boot disk.
-pub fn refusal(
-    device: &devices::Device,
-    mounts: &[(String, Vec<String>)],
-    root_fs: &str,
-    boot: &str,
-) -> Option<String> {
-    let block = device.block.as_deref()?;
-    let disk = device.disk.as_deref().unwrap_or(block);
-    // Every partition of this disk, mounted or not.
-    let disk_parts: Vec<&(String, Vec<String>)> = mounts
+/// One block device as lsblk sees it: a disk, a partition, or something built on them (a LUKS
+/// mapping, an LVM volume). `parent` is the kernel name of what it sits on.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Block {
+    pub path: String,
+    pub kname: String,
+    pub parent: Option<String>,
+    pub kind: String,
+    /// Removable, hot-pluggable or on USB: a drive meant to come and go.
+    pub pluggable: bool,
+    pub mounts: Vec<String>,
+}
+
+/// Every block device, from lsblk. Runs a process, so call it off the UI thread.
+pub fn blocks() -> Vec<Block> {
+    let out = Command::new("lsblk")
+        .args([
+            "-J",
+            "-b",
+            "-o",
+            "PATH,KNAME,PKNAME,TYPE,RM,HOTPLUG,TRAN,MOUNTPOINTS",
+        ])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    parse_blocks(&out)
+}
+
+/// lsblk's JSON, flat or nested (versions differ), into `Block`s.
+fn parse_blocks(json: &str) -> Vec<Block> {
+    let root: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+    let text = |v: &serde_json::Value, k: &str| {
+        v.get(k)
+            .and_then(|s| s.as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    // Older lsblk writes flags as "1"/"0", newer as true/false.
+    let flag = |v: &serde_json::Value, k: &str| match v.get(k) {
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::String(s)) => s == "1",
+        _ => false,
+    };
+    fn walk(v: &serde_json::Value, out: &mut Vec<serde_json::Value>) {
+        out.push(v.clone());
+        if let Some(children) = v.get("children").and_then(|c| c.as_array()) {
+            for c in children {
+                walk(c, out);
+            }
+        }
+    }
+    let mut nodes = Vec::new();
+    if let Some(devs) = root.get("blockdevices").and_then(|d| d.as_array()) {
+        for d in devs {
+            walk(d, &mut nodes);
+        }
+    }
+    nodes
         .iter()
-        .filter(|(b, _)| b == disk || parent_disk(b).is_some_and(|d| d == disk))
+        .filter(|v| !text(v, "path").is_empty())
+        .map(|v| Block {
+            path: text(v, "path"),
+            kname: text(v, "kname"),
+            parent: Some(text(v, "pkname")).filter(|p| !p.is_empty()),
+            kind: text(v, "type"),
+            pluggable: flag(v, "rm") || flag(v, "hotplug") || text(v, "tran") == "usb",
+            mounts: v
+                .get("mountpoints")
+                .and_then(|m| m.as_array())
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|s| s.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default(),
+        })
+        .collect()
+}
+
+/// Everything that sits on `disk`, the disk itself included: its partitions and whatever is
+/// built on them, however deep (a LUKS mapping on a partition, an LVM volume inside that).
+fn family<'a>(disk: &Block, blocks: &'a [Block]) -> Vec<&'a Block> {
+    let by_kname = |k: &str| blocks.iter().find(|b| b.kname == k);
+    blocks
+        .iter()
+        .filter(|b| {
+            // Up the parent chain; the bound stops a malformed listing from looping.
+            let mut at = Some(*b);
+            for _ in 0..16 {
+                match at {
+                    Some(x) if x.kname == disk.kname => return true,
+                    Some(x) => at = x.parent.as_deref().and_then(by_kname),
+                    None => return false,
+                }
+            }
+            false
+        })
+        .collect()
+}
+
+/// Where a removable drive is mounted when the desktop mounted it; anything else on a disk is
+/// the system's (/, /boot, /efi, /home, swap) or something the user set up on purpose.
+fn desktop_mount(m: &str) -> bool {
+    m.starts_with("/run/media/") || m.starts_with("/media/")
+}
+
+/// The refusal reason when the disk at `disk` (a path such as /dev/sdb) must not be written to,
+/// or None when it may. Judged from the whole tree on the disk, so a system on LUKS, LVM or
+/// btrfs subvolumes is recognised however its root is spelled.
+pub fn refusal(disk: &str, blocks: &[Block]) -> Option<String> {
+    let Some(d) = blocks.iter().find(|b| b.path == disk) else {
+        return Some(tr("The drive isn't connected anymore."));
+    };
+    if d.kind != "disk" {
+        return Some(tr("Ferry only writes to removable drives."));
+    }
+    let family = family(d, blocks);
+    let system: Vec<&str> = family
+        .iter()
+        .flat_map(|b| b.mounts.iter())
+        .map(String::as_str)
+        .filter(|m| !desktop_mount(m))
         .collect();
-    // The system disk: a partition holding / or /home, or the root device itself.
-    if let Some((b, ms)) = disk_parts
+    if !system.is_empty() {
+        return Some(
+            tr("This disk runs the system (%1), so Ferry refuses to write to it.")
+                .replace("%1", &system.join(" ")),
+        );
+    }
+    if !d.pluggable {
+        return Some(tr("Ferry only writes to removable drives."));
+    }
+    // LVM or RAID on a stick can't be taken down from here; the user closes it first.
+    if let Some(b) = family
         .iter()
-        .find(|(b, ms)| b == root_fs || ms.iter().any(|m| m == "/" || m == "/home"))
+        .find(|b| !matches!(b.kind.as_str(), "disk" | "part" | "crypt"))
     {
-        let where_ = if ms.is_empty() {
-            b.clone()
-        } else {
-            ms.join(" ")
-        };
-        return Some(system_disk_reason(&where_));
-    }
-    // The boot disk, when /boot lives on it but its partitions aren't listed above.
-    if disk == boot {
-        return Some(system_disk_reason(tr("the boot disk").as_str()));
-    }
-    if !device.removable && disk_parts.is_empty() {
-        // Built-in and nothing mounted is not enough proof it's idle; only removable sticks
-        // and disks the sidebar already shows (plugged or mounted in media folders) are offered.
-        return Some(tr("Ferry only offers removable drives and mounted ones."));
+        return Some(
+            tr("Something on this drive is still in use (%1); close it first.")
+                .replace("%1", &b.path),
+        );
     }
     None
 }
 
-fn system_disk_reason(where_uses_it: &str) -> String {
-    tr("This disk runs the system (%1), so Ferry refuses to write to it.")
-        .replace("%1", where_uses_it)
+/// The drive's /dev/disk/by-id link: a name tied to the physical drive (model and serial), not
+/// to the order drives were plugged in. None when the drive has none. Reads /dev, so call it
+/// off the UI thread.
+pub fn stable_path(disk: &str) -> Option<String> {
+    let dir = Path::new("/dev/disk/by-id");
+    let target = std::fs::canonicalize(disk).ok()?;
+    let names: Vec<String> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| !n.contains("-part"))
+        .filter(|n| std::fs::canonicalize(dir.join(n)).ok().as_ref() == Some(&target))
+        .collect();
+    best_id(names).map(|n| dir.join(n).to_string_lossy().into_owned())
 }
 
-/// The disk a partition name points at: "/dev/sdb1" → "/dev/sdb". None when it isn't a
-/// numbered partition (sda1, nvme0n1p2, mmcblk0p1 …).
-fn parent_disk(block: &str) -> Option<String> {
-    // A partition takes its disk by cutting at the partition number: sda1 → sda,
-    // nvme0n1p2 → nvme0n1 (the "p" before the number), mmcblk0p1 → mmcblk0.
-    let name = block.strip_prefix("/dev/")?;
-    if name.is_empty() {
-        return None;
-    }
-    let cut = if let Some(p) = name.rfind('p') {
-        // A "p" separates disk from number only with a digit before it (nvme0n1p2,
-        // mmcblk0p1); in names like loop0 the "p" is just a letter.
-        if !name[..p].ends_with(|c: char| c.is_ascii_digit())
-            || !name[p + 1..].starts_with(|c: char| c.is_ascii_digit())
-        {
-            return None;
-        }
-        p
-    } else {
-        // No separator (sda1, vdb2): cut at the first digit, before the number run.
-        name.find(|c: char| c.is_ascii_digit())?
+/// Of a drive's by-id names, the one that names it best: model and serial first, since cheap
+/// USB bridges often report the same placeholder WWN (wwn-0x5000000000000001, scsi-3500…),
+/// which two different sticks could share.
+fn best_id(mut names: Vec<String>) -> Option<String> {
+    let rank = |n: &str| {
+        ["usb-", "mmc-", "ata-", "nvme-"]
+            .iter()
+            .position(|p| n.starts_with(p))
+            .unwrap_or(4)
     };
-    Some(format!("/dev/{}", &name[..cut]))
+    names.sort_by_key(|n| (rank(n), n.clone()));
+    names.into_iter().next()
 }
 
-/// The (partition, mountpoints) pairs of every block device, for `refusal` to check against.
-/// Runs lsblk, so call it off the UI thread.
-pub fn mounts() -> Vec<(String, Vec<String>)> {
-    let out = Command::new("lsblk")
-        .args(["-J", "-b", "-o", "PATH,MOUNTPOINTS"])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default();
-    let root: serde_json::Value = serde_json::from_str(&out).unwrap_or_default();
-    let mut found = Vec::new();
-    fn walk(v: &serde_json::Value, found: &mut Vec<(String, Vec<String>)>) {
-        let path = v.get("path").and_then(|p| p.as_str()).unwrap_or("");
-        let mounts: Vec<String> = v
-            .get("mountpoints")
-            .and_then(|m| m.as_array())
-            .map(|m| {
-                m.iter()
-                    .filter_map(|s| s.as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .collect()
-            })
-            .unwrap_or_default();
-        if !path.is_empty() {
-            found.push((path.to_string(), mounts));
-        }
-        if let Some(children) = v.get("children").and_then(|c| c.as_array()) {
-            for c in children {
-                walk(c, found);
-            }
+/// Writes `image` to the whole drive at `stable` (its /dev/disk/by-id link, from
+/// `candidates`), verifies it, and says what happened. The drive is checked again here, since
+/// the dialog may have sat open while drives were swapped; writing goes through the by-id link,
+/// so another drive that took the old /dev/sdX name can't receive it. dd and the read-back run
+/// as root through one pkexec call, so the password is asked once.
+pub fn write(image: &Path, stable: &str) -> Result<String, String> {
+    let disk = std::fs::canonicalize(stable)
+        .map_err(|_| tr("The drive isn't connected anymore."))?
+        .to_string_lossy()
+        .into_owned();
+    let blocks = blocks();
+    if let Some(why) = refusal(&disk, &blocks) {
+        return Err(why);
+    }
+    // Whatever the desktop mounted from the drive would be trashed mid-write: unmount it all,
+    // deepest first, then close unlocked LUKS containers so no mapping still points into it.
+    let d = blocks
+        .iter()
+        .find(|b| b.path == disk)
+        .ok_or_else(|| tr("The drive isn't connected anymore."))?;
+    let family = family(d, &blocks);
+    for b in family.iter().rev().filter(|b| !b.mounts.is_empty()) {
+        devices::unmount(&b.path)?;
+    }
+    for b in family.iter().rev().filter(|b| b.kind == "crypt") {
+        if let Some(container) = b
+            .parent
+            .as_deref()
+            .and_then(|k| blocks.iter().find(|x| x.kname == k))
+        {
+            devices::lock(&container.path)?;
         }
     }
-    if let Some(devs) = root.get("blockdevices").and_then(|d| d.as_array()) {
-        for d in devs {
-            walk(d, &mut found);
-        }
-    }
-    found
+    write_checked(image, stable)
 }
 
-/// The root filesystem's device, as lsblk spells it ("/dev/sda3").
-pub fn root_fs() -> String {
-    Command::new("findmnt")
-        .args(["-n", "-o", "SOURCE", "/"])
-        .output()
-        .ok()
-        .and_then(|o| {
-            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            (!s.is_empty() && s.starts_with('/')).then_some(s)
-        })
-        .unwrap_or_default()
-}
-
-/// Where the boot disk sits: the disk holding the /boot mount, else the one holding /.
-pub fn boot_disk() -> String {
-    let out = Command::new("findmnt")
-        .args(["-rn", "-o", "SOURCE,TARGET"])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default();
-    let mut boot = String::new();
-    let mut root = String::new();
-    for line in out.lines() {
-        let mut cols = line.split_whitespace();
-        let (Some(source), Some(target)) = (cols.next(), cols.next()) else {
-            continue;
-        };
-        if target == "/boot" || target.starts_with("/boot/") {
-            boot = parent_disk(source).unwrap_or_else(|| source.to_string());
-        } else if target == "/" && root.is_empty() {
-            root = parent_disk(source).unwrap_or_else(|| source.to_string());
-        }
-    }
-    if !boot.is_empty() { boot } else { root }
-}
-
-/// Writes `image` to the whole disk `disk`, verifies it, and says what happened. `dd` needs
-/// root, so it runs under pkexec; the desktop's polkit agent asks for the password.
-pub fn write(image: &Path, disk: &str) -> Result<String, String> {
+/// The root half of `write`: dd the image onto `target` and read it back, once `write` has
+/// made sure `target` is a drive that may take it.
+fn write_checked(image: &Path, target: &str) -> Result<String, String> {
     let size = std::fs::metadata(image)
-        .map_err(|e| format!("{:?}: {e}", image))?
+        .map_err(|e| format!("{}: {e}", image.display()))?
         .len();
-    // Whole MiB plus what's left, so the read-back covers the image exactly.
-    let count = size.div_ceil(1024 * 1024);
     let name = image
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let target = disk.to_string();
-    // Partitions of this disk that are mounted would be trashed mid-write; unmount them
-    // first, the same way the format dialog does.
-    for (part, where_) in mounts() {
-        if !where_.is_empty() && parent_disk(&part).is_some_and(|d| d == target) {
-            devices::unmount(&part)?;
-        }
-    }
-    let write = Command::new("pkexec")
-        .arg("dd")
-        .arg(format!("if={}", image.display()))
-        .arg(format!("of={target}"))
-        .arg("bs=4M")
-        .arg("conv=fsync")
-        .arg("status=none")
+    // The paths and size travel as arguments, never inside the script. nocreat: if the drive
+    // vanished, dd fails instead of making a file in /dev. head -c reads back exactly the
+    // image's length, so the checksums compare like with like.
+    let out = Command::new("pkexec")
+        .args([
+            "sh",
+            "-c",
+            r#"dd if="$1" of="$2" bs=4M conv=fsync,nocreat status=none \
+               && head -c "$3" "$2" | sha256sum && sha256sum < "$1""#,
+            "ferry",
+        ])
+        .arg(image)
+        .arg(target)
+        .arg(size.to_string())
         .stdin(std::process::Stdio::null())
         .output()
-        .map_err(|e| format!("dd: {e}"))?;
-    if !write.status.success() {
-        return Err(failure(&write.stderr, "dd"));
+        .map_err(|e| format!("pkexec: {e}"))?;
+    if !out.status.success() {
+        return Err(failure(&out.stderr, "dd"));
     }
-    // Read the disk back and compare checksums; a partial write shows up here, not later.
-    let verify = Command::new("pkexec")
-        .arg("sh")
-        .arg("-c")
-        .arg(format!(
-            "dd if={target} bs=1M count={count} status=none | sha256sum; sha256sum {}",
-            shell_quote(&image.display().to_string())
-        ))
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| format!("sha256sum: {e}"))?;
-    if !verify.status.success() {
-        return Err(failure(&verify.stderr, "sha256sum"));
-    }
-    let text = String::from_utf8_lossy(&verify.stdout);
+    let text = String::from_utf8_lossy(&out.stdout);
     let sums: Vec<&str> = text
         .lines()
-        .filter_map(|l| l.split_once("  "))
-        .map(|(sum, _)| sum)
+        .filter_map(|l| l.split_whitespace().next())
         .collect();
     if sums.len() != 2 || sums[0] != sums[1] {
         return Err(tr(
@@ -228,32 +277,16 @@ pub fn write(image: &Path, disk: &str) -> Result<String, String> {
     Ok(tr("Wrote %1 and verified").replace("%1", &name))
 }
 
-/// pkexec's own refusal (user cancelled, auth failed) reads differently from a tool's error.
-fn failure(stderr: &[u8], tool: &str) -> String {
-    let err = String::from_utf8_lossy(stderr);
-    if err.contains("Not authorized") || err.contains("Cancelled by user") {
-        return tr("Writing needs your password, which wasn't given.");
-    }
-    let line = err
-        .lines()
-        .rfind(|l| !l.trim().is_empty())
-        .unwrap_or("failed");
-    format!("{tool}: {}", line.trim())
-}
-
-fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', r#"'"'"'"#))
-}
-
 /// The whole disks that could take an image, each with its refusal reason when it can't.
 /// Built from what the sidebar sees: a device's `disk` is the whole disk its partitions sit
 /// on, and a device without one is itself a disk, so several partitions of one stick collapse
-/// into a single candidate. `mounts` comes from `mounts()`.
+/// into a single candidate. Each candidate's `disk` is set to the drive's stable link
+/// (`stable_path`, passed in as `stable` so tests needn't touch /dev); a drive without one is
+/// refused, since it couldn't be told apart from whatever takes its name later.
 pub fn candidates(
     devices: &[devices::Device],
-    mounts: &[(String, Vec<String>)],
-    root_fs: &str,
-    boot: &str,
+    blocks: &[Block],
+    stable: impl Fn(&str) -> Option<String>,
 ) -> Vec<(devices::Device, Option<String>)> {
     let mut seen: Vec<String> = Vec::new();
     let mut out = Vec::new();
@@ -274,24 +307,42 @@ pub fn candidates(
             continue;
         }
         seen.push(block.clone());
-        // A Device standing for the disk itself, so refusal() and the dialog read it like
-        // any other device: what it's called, how big, whether it can be written to.
+        let id = stable(&block);
+        let why = refusal(&block, blocks).or_else(|| {
+            id.is_none().then(|| {
+                tr("Ferry can't tell this drive apart from others, so it won't write to it.")
+            })
+        });
+        // A Device standing for the disk itself, so the dialog reads it like any other device:
+        // what it's called, how big, whether it can be written to.
         let disk_dev = devices::Device {
             name: d.name.clone(),
             kind: d.kind,
             mount: None,
-            block: Some(block.clone()),
-            disk: None,
+            block: Some(block),
+            disk: id,
             fstype: String::new(),
             size: d.size,
             used: None,
             detail: d.detail.clone(),
             removable: d.removable,
         };
-        let why = refusal(&disk_dev, mounts, root_fs, boot);
         out.push((disk_dev, why));
     }
     out
+}
+
+/// pkexec's own refusal (user cancelled, auth failed) reads differently from a tool's error.
+fn failure(stderr: &[u8], tool: &str) -> String {
+    let err = String::from_utf8_lossy(stderr);
+    if err.contains("Not authorized") || err.contains("Cancelled by user") {
+        return tr("Writing needs your password, which wasn't given.");
+    }
+    let line = err
+        .lines()
+        .rfind(|l| !l.trim().is_empty())
+        .unwrap_or("failed");
+    format!("{tool}: {}", line.trim())
 }
 
 #[cfg(test)]
@@ -327,74 +378,113 @@ mod tests {
         assert!(!is_disk_image(Path::new(".iso")));
     }
 
-    #[test]
-    fn refuses_the_system_disk() {
-        // The device stands in for /dev/sda itself (a partitioned disk shown via its
-        // partition carries the same disk); its sda3 partition holds /.
-        let disk = device("/dev/sda3", Some("/dev/sda"), false);
-        let mounts = vec![("/dev/sda3".to_string(), vec!["/".to_string()])];
-        let why = refusal(&disk, &mounts, "/dev/sda3", "/dev/sda").unwrap();
-        assert!(why.contains("/"), "the reason names where: {why}");
-    }
+    /// lsblk's view of this kind of machine: the system on LUKS + btrfs on an NVMe disk, its
+    /// ESP at /boot, a USB stick the desktop mounted, and a second internal disk.
+    const LSBLK: &str = r#"{"blockdevices": [
+        {"path":"/dev/nvme0n1","kname":"nvme0n1","pkname":null,"type":"disk","rm":false,"hotplug":false,"tran":"nvme","mountpoints":[null]},
+        {"path":"/dev/nvme0n1p1","kname":"nvme0n1p1","pkname":"nvme0n1","type":"part","rm":false,"hotplug":false,"tran":"nvme","mountpoints":["/boot"]},
+        {"path":"/dev/nvme0n1p2","kname":"nvme0n1p2","pkname":"nvme0n1","type":"part","rm":false,"hotplug":false,"tran":"nvme","mountpoints":[null]},
+        {"path":"/dev/mapper/root","kname":"dm-0","pkname":"nvme0n1p2","type":"crypt","rm":false,"hotplug":false,"tran":null,"mountpoints":["/home","/"]},
+        {"path":"/dev/sda","kname":"sda","pkname":null,"type":"disk","rm":false,"hotplug":true,"tran":"usb","mountpoints":[null]},
+        {"path":"/dev/sda1","kname":"sda1","pkname":"sda","type":"part","rm":false,"hotplug":true,"tran":null,"mountpoints":["/run/media/u/STICK"]},
+        {"path":"/dev/sdb","kname":"sdb","pkname":null,"type":"disk","rm":"0","hotplug":"0","tran":"sata","mountpoints":[null],
+         "children":[{"path":"/dev/sdb1","kname":"sdb1","pkname":"sdb","type":"part","rm":"0","hotplug":"0","tran":null,"mountpoints":["/mnt/data"]}]},
+        {"path":"/dev/sdc","kname":"sdc","pkname":null,"type":"disk","rm":"1","hotplug":"1","tran":"usb","mountpoints":[null]},
+        {"path":"/dev/sdc1","kname":"sdc1","pkname":"sdc","type":"part","rm":"1","hotplug":"1","tran":null,"mountpoints":[null]},
+        {"path":"/dev/mapper/luks-x","kname":"dm-1","pkname":"sdc1","type":"crypt","rm":false,"hotplug":false,"tran":null,"mountpoints":["[SWAP]"]}
+    ]}"#;
 
     #[test]
-    fn refuses_when_boot_lives_on_the_disk() {
-        let disk = device("/dev/sda", None, true);
-        assert!(refusal(&disk, &[], "/dev/sda3", "/dev/sda").is_some());
-    }
-
-    #[test]
-    fn refuses_builtin_disks_that_are_not_plugged_or_mounted() {
-        // Nothing mounted and not removable: not enough proof it's idle.
-        let disk = device("/dev/sdb", None, false);
-        assert!(refusal(&disk, &[], "/dev/sda3", "/dev/sda").is_some());
-    }
-
-    #[test]
-    fn offers_a_removable_stick() {
-        let stick = device("/dev/sdb", None, true);
-        assert_eq!(refusal(&stick, &[], "/dev/sda3", "/dev/sda"), None);
-    }
-
-    #[test]
-    fn offers_a_disk_with_its_own_partitions_when_removable() {
-        // A stick that was partitioned once still shows whole-disk writes.
-        let stick = device("/dev/sdb", None, true);
-        let mounts = vec![(
-            "/dev/sdb1".to_string(),
-            vec!["/run/media/u/DATA".to_string()],
-        )];
-        assert_eq!(refusal(&stick, &mounts, "/dev/sda3", "/dev/sda"), None);
-    }
-
-    #[test]
-    fn finds_parent_disks() {
-        assert_eq!(parent_disk("/dev/sdb1").as_deref(), Some("/dev/sdb"));
-        assert_eq!(
-            parent_disk("/dev/nvme0n1p2").as_deref(),
-            Some("/dev/nvme0n1")
+    fn parses_flat_and_nested_lsblk() {
+        let blocks = parse_blocks(LSBLK);
+        assert_eq!(blocks.len(), 11);
+        let sdb1 = blocks.iter().find(|b| b.path == "/dev/sdb1").unwrap();
+        assert_eq!(sdb1.parent.as_deref(), Some("sdb"));
+        assert_eq!(sdb1.mounts, ["/mnt/data"]);
+        // A USB stick that only says hotplug (rm is false) still counts as pluggable.
+        assert!(
+            blocks
+                .iter()
+                .find(|b| b.path == "/dev/sda")
+                .unwrap()
+                .pluggable
         );
-        assert_eq!(
-            parent_disk("/dev/mmcblk0p1").as_deref(),
-            Some("/dev/mmcblk0")
+        assert!(
+            !blocks
+                .iter()
+                .find(|b| b.path == "/dev/nvme0n1")
+                .unwrap()
+                .pluggable
         );
-        assert_eq!(parent_disk("/dev/sda").as_deref(), None);
-        assert_eq!(parent_disk("/dev/loop0").as_deref(), None);
     }
 
     #[test]
-    fn collapses_a_sticks_partitions_into_one_disk() {
-        // What the sidebar shows: two partitions of one stick, plus a bare disk.
-        let devs = vec![
-            device("/dev/sdb1", Some("/dev/sdb"), true),
-            device("/dev/sdb2", Some("/dev/sdb"), true),
-            device("/dev/sdc", None, true),
+    fn refuses_a_system_on_luks_found_through_the_mapping() {
+        let blocks = parse_blocks(LSBLK);
+        let why = refusal("/dev/nvme0n1", &blocks).unwrap();
+        // / and /home are found through /dev/mapper/root, not only /boot.
+        assert!(why.contains("/home") && why.contains("/boot"), "{why}");
+        // Even with /boot elsewhere (an ESP at /efi on another disk), the root still refuses.
+        let no_boot: Vec<Block> = blocks
+            .into_iter()
+            .filter(|b| b.path != "/dev/nvme0n1p1")
+            .collect();
+        assert!(refusal("/dev/nvme0n1", &no_boot).unwrap().contains("/home"));
+    }
+
+    #[test]
+    fn refuses_internal_disks_and_anything_mounted_outside_media() {
+        let blocks = parse_blocks(LSBLK);
+        assert!(refusal("/dev/sdb", &blocks).unwrap().contains("/mnt/data"));
+        // A partition is never a target: only whole disks.
+        assert!(refusal("/dev/sda1", &blocks).is_some());
+        // Active swap on an unlocked stick is the system's too.
+        assert!(refusal("/dev/sdc", &blocks).unwrap().contains("[SWAP]"));
+        // A drive that is gone is refused, not assumed fine.
+        assert!(refusal("/dev/sdz", &blocks).is_some());
+    }
+
+    #[test]
+    fn prefers_the_by_id_name_with_a_serial() {
+        let names = [
+            "scsi-35000000000000001",
+            "usb-Micron_CT1000X10PROSSD9_2424E8CAC5B3-0:0",
+            "wwn-0x5000000000000001",
         ];
-        let out = candidates(&devs, &[], "/dev/sda3", "/dev/sda");
+        assert_eq!(
+            best_id(names.iter().map(|s| s.to_string()).collect()).as_deref(),
+            Some("usb-Micron_CT1000X10PROSSD9_2424E8CAC5B3-0:0")
+        );
+        assert_eq!(best_id(Vec::new()), None);
+    }
+
+    #[test]
+    fn offers_a_usb_stick_the_desktop_mounted() {
+        let blocks = parse_blocks(LSBLK);
+        assert_eq!(refusal("/dev/sda", &blocks), None);
+    }
+
+    #[test]
+    fn collapses_a_sticks_partitions_and_needs_a_stable_name() {
+        let blocks = parse_blocks(LSBLK);
+        let devs = vec![
+            device("/dev/sda1", Some("/dev/sda"), true),
+            device("/dev/sda2", Some("/dev/sda"), true),
+            device("/dev/sdb1", Some("/dev/sdb"), false),
+        ];
+        let stable = |d: &str| (d == "/dev/sda").then(|| "/dev/disk/by-id/usb-Stick_1".to_string());
+        let out = candidates(&devs, &blocks, stable);
         assert_eq!(out.len(), 2);
-        assert_eq!(out[0].0.block.as_deref(), Some("/dev/sdb"));
-        assert_eq!(out[1].0.block.as_deref(), Some("/dev/sdc"));
-        assert!(out.iter().all(|(_, why)| why.is_none()));
+        assert_eq!(out[0].0.block.as_deref(), Some("/dev/sda"));
+        assert_eq!(
+            out[0].0.disk.as_deref(),
+            Some("/dev/disk/by-id/usb-Stick_1")
+        );
+        assert_eq!(out[0].1, None);
+        assert!(out[1].1.is_some());
+        // The same stick with no by-id link can't be told apart from a later one: refused.
+        let out = candidates(&devs[..1], &blocks, |_| None);
+        assert!(out[0].1.is_some());
     }
 
     /// A real write-and-verify round trip. Only ever point it at a throwaway loop device:
@@ -414,9 +504,12 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let image = dir.join("test.img");
-        let data: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+        // Not a whole number of MiB, so a read-back that rounds up would fail the verify.
+        let data: Vec<u8> = (0..3_000_001u32).map(|i| (i % 251) as u8).collect();
         std::fs::write(&image, &data).unwrap();
-        let msg = write(&image, &block).expect("writes and verifies");
+        // A loop device has no by-id link; its own path stands in. Loop devices aren't
+        // pluggable, so this calls the writing half directly rather than through refusal.
+        let msg = write_checked(&image, &block).expect("writes and verifies");
         assert!(msg.contains("test.img"), "{msg:?}");
         // Only the image's worth of bytes: the loop device can be larger than the image.
         use std::io::Read;
