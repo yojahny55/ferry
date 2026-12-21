@@ -4783,19 +4783,27 @@ impl App {
                     self.column_row(ui, k, i, row, p);
                 }
             });
+        // The child ui doesn't move this one's cursor; without this every column has zero
+        // width and the next one is drawn on top of it.
+        ui.advance_cursor_after_rect(rect);
     }
 
     /// One compact row of a columns-view column: glyph, name, chevron for folders. Deeper
     /// columns know names only, so the glyph comes from the name's shape.
     fn column_row(&mut self, ui: &mut Ui, k: usize, i: usize, row: usize, p: &Palette) {
-        let Some(name) = self.col_name(k, i) else {
+        let Some(name) = self.col_name(k, row) else {
             return;
         };
         let Some(base) = self.col_path(k) else {
             return;
         };
         let path = base.join(name);
-        let is_dir = self.column_dirs.contains(&path);
+        // The first column is the pane's own listing, whose folders column reads never record.
+        let is_dir = if k == 0 {
+            self.entries[i].is_dir
+        } else {
+            self.column_dirs.contains(&path)
+        };
         let e = Entry {
             name: name.to_string(),
             path: path.clone(),
@@ -4815,6 +4823,10 @@ impl App {
         if selected {
             ui.painter()
                 .rect_filled(rect, r, p.accent.gamma_multiply(0.28));
+        } else if self.col_path(k + 1) == Some(&path) {
+            // The folder the next column shows, so the path stays visible.
+            ui.painter()
+                .rect_filled(rect, r, p.accent.gamma_multiply(0.12));
         } else if resp.hovered() {
             ui.painter().rect_filled(rect, r, p.surface);
         }
