@@ -266,6 +266,9 @@ struct AnimPlay {
     handle: egui::TextureHandle,
     start: Instant,
     shown: usize,
+    /// Whether a preview drew it since the last poll; one that went unseen is dropped, so a
+    /// file scrolled away or a zoom change frees the frames and stops the repaints.
+    seen: bool,
 }
 
 enum Loaded {
@@ -274,7 +277,7 @@ enum Loaded {
     /// or over the decoding caps, and the static thumbnail stays.
     Anim {
         path: PathBuf,
-        anim: Option<crate::anim::Anim>,
+        anim: Option<(crate::anim::Anim, Vec<egui::ColorImage>)>,
     },
     /// A columns-view column's folder arrived: the folder's names, sorted folders-first.
     Column {
@@ -4893,7 +4896,8 @@ impl App {
             && self.cursor == Some(i)
             && crate::anim::supports(&path)
         {
-            if let Some(play) = self.anim.as_ref().filter(|a| a.path == path) {
+            if let Some(play) = self.anim.as_mut().filter(|a| a.path == path) {
+                play.seen = true;
                 let size = play.handle.size_vec2();
                 let scale = (slot.width() / size.x).min(slot.height() / size.y);
                 return Some((
@@ -4916,19 +4920,35 @@ impl App {
     /// Start decoding the animation of a previewed file: one decode at a time, and at most
     /// one per second, so rows and panes can't stack or trade decodes while it loads.
     fn anim_request(&mut self, path: &Path) {
-        if self.anim_loading.is_some()
-            || self.anim.as_ref().is_some_and(|a| a.path == path)
-            || self
-                .anim_switched
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+        if self.anim_loading.is_some() || self.anim.as_ref().is_some_and(|a| a.path == path) {
+            return;
+        }
+        if let Some(left) = self
+            .anim_switched
+            .and_then(|t| Duration::from_secs(1).checked_sub(t.elapsed()))
         {
+            // Throttled: come back when the second is up, or a still pointer never starts it.
+            self.ctx.request_repaint_after(left);
             return;
         }
         self.anim_switched = Some(Instant::now());
         self.anim_loading = Some(path.to_path_buf());
         let (tx, ctx, path) = (self.load_tx.clone(), self.ctx.clone(), path.to_path_buf());
         std::thread::spawn(move || {
-            let anim = crate::anim::load(&path);
+            // The textures' pixels are made here too, and the raw frames dropped, so the UI
+            // thread neither converts hundreds of frames nor holds two copies of them.
+            let anim = crate::anim::load(&path).map(|mut anim| {
+                let colors = std::mem::take(&mut anim.frames)
+                    .into_iter()
+                    .map(|f| {
+                        egui::ColorImage::from_rgba_unmultiplied(
+                            [f.width() as usize, f.height() as usize],
+                            f.as_raw(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                (anim, colors)
+            });
             let _ = tx.send(Loaded::Anim { path, anim });
             ctx.request_repaint();
         });
@@ -6221,17 +6241,7 @@ impl App {
                     // Only the decode still awaited counts; a stale one is dropped.
                     if self.anim_loading.as_deref() == Some(path.as_path()) {
                         self.anim_loading = None;
-                        if let Some(anim) = anim.filter(|a| !a.frames.is_empty()) {
-                            let colors: Vec<_> = anim
-                                .frames
-                                .iter()
-                                .map(|f| {
-                                    egui::ColorImage::from_rgba_unmultiplied(
-                                        [f.width() as usize, f.height() as usize],
-                                        f.as_raw(),
-                                    )
-                                })
-                                .collect();
+                        if let Some((anim, colors)) = anim.filter(|(_, c)| !c.is_empty()) {
                             let handle = ctx.load_texture(
                                 "ferry-anim",
                                 colors[0].clone(),
@@ -6244,6 +6254,8 @@ impl App {
                                 handle,
                                 start: Instant::now(),
                                 shown: 0,
+                                // It was asked for by a preview; the next draw confirms it.
+                                seen: true,
                             });
                             ctx.request_repaint();
                         }
@@ -6435,7 +6447,11 @@ impl App {
         let now = ctx.input(|i| i.time);
         // Advance the playing animation and schedule its next frame; a one-shot animation
         // stops asking once its last frame is up.
+        if self.anim.as_ref().is_some_and(|play| !play.seen) {
+            self.anim = None;
+        }
         if let Some(play) = self.anim.as_mut() {
+            play.seen = false;
             let idx = crate::anim::frame_index(&play.anim, play.start.elapsed());
             if idx != play.shown {
                 play.handle
@@ -9160,7 +9176,7 @@ mod anim_tests {
         }
         assert!(loaded, "the GIF decode reached the app");
         let play = app.anim.as_ref().unwrap();
-        assert_eq!(play.anim.frames.len(), 2);
+        assert_eq!(play.colors.len(), 2);
         let shown = play.shown;
 
         // Playback runs on the wall clock: the 300 ms cycle is shorter than the window, so a
@@ -9176,6 +9192,14 @@ mod anim_tests {
             }
         }
         assert!(moved, "the animation advanced on its own");
+
+        // Once no preview shows it, the frames are freed and the repaints stop.
+        app.cursor = None;
+        for _ in 0..3 {
+            time += 0.05;
+            timed_frame(&ctx, &mut app, time);
+        }
+        assert!(app.anim.is_none(), "an unseen animation is dropped");
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -124,7 +124,7 @@ pub fn frame_index(anim: &Anim, elapsed: Duration) -> usize {
             return i;
         }
     }
-    anim.frames.len() - 1
+    anim.delays.len() - 1
 }
 
 #[cfg(test)]
