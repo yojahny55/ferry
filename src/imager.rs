@@ -219,9 +219,23 @@ pub fn write(image: &Path, stable: &str) -> Result<String, String> {
         .find(|b| b.path == disk)
         .ok_or_else(|| tr("The drive isn't connected anymore."))?;
     let family = family(d, &blocks);
+    // What was unmounted, so a write that never started (the password prompt cancelled, an
+    // unmount refused halfway) can mount it back and leave the drive as it was found.
+    let mut unmounted: Vec<&str> = Vec::new();
+    let remount = |unmounted: &[&str]| {
+        for block in unmounted.iter().rev() {
+            let _ = devices::mount(block);
+        }
+    };
     for b in family.iter().rev().filter(|b| !b.mounts.is_empty()) {
-        devices::unmount(&b.path)?;
+        if let Err(e) = devices::unmount(&b.path) {
+            remount(&unmounted);
+            return Err(e);
+        }
+        unmounted.push(&b.path);
     }
+    // shortcut: a LUKS container locked here stays locked if the write doesn't start; it would
+    // need the passphrase again, which Ferry doesn't keep.
     for b in family.iter().rev().filter(|b| b.kind == "crypt") {
         if let Some(container) = b
             .parent
@@ -231,14 +245,21 @@ pub fn write(image: &Path, stable: &str) -> Result<String, String> {
             devices::lock(&container.path)?;
         }
     }
-    write_checked(image, stable)
+    write_checked(image, stable).map_err(|(message, untouched)| {
+        if untouched {
+            remount(&unmounted);
+        }
+        message
+    })
 }
 
 /// The root half of `write`: dd the image onto `target` and read it back, once `write` has
 /// made sure `target` is a drive that may take it.
-fn write_checked(image: &Path, target: &str) -> Result<String, String> {
+/// Writes and verifies in one pkexec run. The error says whether the drive was left untouched:
+/// pkexec exits 126 or 127 when the password prompt was cancelled or refused, before dd ran.
+fn write_checked(image: &Path, target: &str) -> Result<String, (String, bool)> {
     let size = std::fs::metadata(image)
-        .map_err(|e| format!("{}: {e}", image.display()))?
+        .map_err(|e| (format!("{}: {e}", image.display()), true))?
         .len();
     let name = image
         .file_name()
@@ -260,9 +281,10 @@ fn write_checked(image: &Path, target: &str) -> Result<String, String> {
         .arg(size.to_string())
         .stdin(std::process::Stdio::null())
         .output()
-        .map_err(|e| format!("pkexec: {e}"))?;
+        .map_err(|e| (format!("pkexec: {e}"), true))?;
     if !out.status.success() {
-        return Err(failure(&out.stderr, "dd"));
+        let untouched = matches!(out.status.code(), Some(126 | 127));
+        return Err((failure(&out.stderr, "dd"), untouched));
     }
     let text = String::from_utf8_lossy(&out.stdout);
     let sums: Vec<&str> = text
@@ -270,8 +292,9 @@ fn write_checked(image: &Path, target: &str) -> Result<String, String> {
         .filter_map(|l| l.split_whitespace().next())
         .collect();
     if sums.len() != 2 || sums[0] != sums[1] {
-        return Err(tr(
-            "The disk's contents don't match the image. Try writing it again.",
+        return Err((
+            tr("The disk's contents don't match the image. Try writing it again."),
+            false,
         ));
     }
     Ok(tr("Wrote %1 and verified").replace("%1", &name))
