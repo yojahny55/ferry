@@ -81,46 +81,74 @@ pub fn list(dir: &Path) -> (usize, Vec<(PathBuf, ActionDef)>) {
     (skipped, defs)
 }
 
-/// Quotes one path for the shell: single quotes around it, with any `'` inside escaped the
-/// POSIX way ('\'').
-fn quote(path: &Path) -> String {
-    let s = path.to_string_lossy();
-    format!("'{}'", s.replace('\'', r"'\''"))
-}
-
-/// Fills a definition's command in for the chosen paths: %f the first, %F all of them
-/// (quoted, space-separated), %d the first path's folder. An unknown placeholder stays
-/// as written.
-pub fn expand(def: &ActionDef, paths: &[PathBuf]) -> String {
-    let first = paths.first().map(PathBuf::as_path).unwrap_or(Path::new(""));
-    let dir = first.parent().unwrap_or(Path::new(""));
-    let all: Vec<String> = paths.iter().map(|p| quote(p)).collect();
+/// Turns a definition's command into a shell script for `sh -c script ferry <paths…>`, with
+/// `FERRY_DIR` set to the first path's folder: %f becomes "$1" (the first path), %F "$@" (all
+/// of them) and %d "$FERRY_DIR". File names never go into the script's text, so no name, however
+/// it's written, can be read as shell code. A placeholder the user already put in quotes is
+/// written to fit them, so `"%f"` stays one word too. An unknown placeholder stays as written.
+pub fn expand(def: &ActionDef) -> String {
+    #[derive(PartialEq)]
+    enum Quote {
+        None,
+        Single,
+        Double,
+    }
+    let mut quote = Quote::None;
     let mut out = String::new();
-    let mut chars = def.command.chars().peekable();
+    let mut chars = def.command.chars();
     while let Some(c) = chars.next() {
         if c != '%' {
             out.push(c);
+            match (c, &quote) {
+                ('\'', Quote::None) => quote = Quote::Single,
+                ('\'', Quote::Single) => quote = Quote::None,
+                ('"', Quote::None) => quote = Quote::Double,
+                ('"', Quote::Double) => quote = Quote::None,
+                // An escaped character is never a quote; copy it through untouched.
+                ('\\', Quote::None | Quote::Double) => out.extend(chars.next()),
+                _ => {}
+            }
             continue;
         }
-        match chars.next() {
-            Some('f') => out.push_str(&first.to_string_lossy()),
-            Some('F') => {
-                for (i, q) in all.iter().enumerate() {
-                    if i > 0 {
-                        out.push(' ');
-                    }
-                    out.push_str(q);
-                }
-            }
-            Some('d') => out.push_str(&dir.to_string_lossy()),
+        let var = match chars.next() {
+            Some('f') => "$1",
+            Some('F') => "$@",
+            Some('d') => "$FERRY_DIR",
             Some(other) => {
                 out.push('%');
                 out.push(other);
+                continue;
             }
-            None => out.push('%'),
+            None => {
+                out.push('%');
+                continue;
+            }
+        };
+        match quote {
+            Quote::None => out.push_str(&format!("\"{var}\"")),
+            Quote::Double => out.push_str(var),
+            // Inside single quotes nothing expands: step out, expand, step back in.
+            Quote::Single => out.push_str(&format!("'\"{var}\"'")),
         }
     }
     out
+}
+
+/// The command that runs a definition on `paths`: the paths travel as arguments, never as
+/// script text (see `expand`).
+pub fn command(def: &ActionDef, paths: &[PathBuf]) -> std::process::Command {
+    let dir = paths
+        .first()
+        .and_then(|p| p.parent())
+        .unwrap_or(Path::new(""));
+    let mut command = std::process::Command::new("sh");
+    command
+        .arg("-c")
+        .arg(expand(def))
+        .arg("ferry")
+        .args(paths)
+        .env("FERRY_DIR", dir);
+    command
 }
 
 #[cfg(test)]
@@ -192,36 +220,38 @@ mod tests {
     }
 
     #[test]
-    fn expand_fills_placeholders() {
-        let d = def("t", "any", "cp %f %d && echo %F %x");
-        let a = PathBuf::from("/home/me/one two.txt");
-        let b = PathBuf::from("/home/me/it's here.txt");
-        assert_eq!(
-            expand(&d, std::slice::from_ref(&a)),
-            format!(
-                "cp {} {} && echo {} %x",
-                a.display(),
-                a.parent().unwrap().display(),
-                quote(&a)
-            )
-        );
-        assert_eq!(
-            expand(&d, &[a.clone(), b.clone()]),
-            format!(
-                "cp {} {} && echo {} {} %x",
-                a.display(),
-                a.parent().unwrap().display(),
-                quote(&a),
-                quote(&b)
-            )
-        );
-        // No paths: the placeholders expand to nothing, not to a panic.
-        let n = def("n", "any", "run %f %F %d");
-        assert_eq!(expand(&n, &[]), "run   ");
+    fn expand_turns_placeholders_into_arguments() {
+        let d = def("t", "any", "cp %f %d && echo %F %x 100%");
+        assert_eq!(expand(&d), r#"cp "$1" "$FERRY_DIR" && echo "$@" %x 100%"#);
     }
 
     #[test]
-    fn quote_escapes_single_quotes() {
-        assert_eq!(quote(Path::new("a'b.txt")), r#"'a'\''b.txt'"#);
+    fn file_names_are_never_run_as_shell_code() {
+        let dir = std::env::temp_dir().join(format!("ferry-actions-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let evil = dir.join(r#"$(touch pwned) `touch pwned2` it's "x".txt"#);
+        let plain = dir.join("two words.txt");
+        // A user who quotes the placeholder themselves must not reopen the hole either.
+        let d = ActionDef {
+            name: "t".into(),
+            target: Target::Any,
+            command: r#"printf '%s|' %f "%f" '%f' %F; printf '%s' %d > out"#.into(),
+        };
+        let out = command(&d, &[evil.clone(), plain.clone()])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert!(!dir.join("pwned").exists() && !dir.join("pwned2").exists());
+        let printed = String::from_utf8(out.stdout).unwrap();
+        let e = evil.display();
+        let p = plain.display();
+        assert_eq!(printed, format!("{e}|{e}|{e}|{e}|{p}|"));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("out")).unwrap(),
+            dir.display().to_string()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -116,8 +116,10 @@ right-click menu, after the built-in entries:
 
 - `target` is `file`, `folder` or `any`: what the entry applies to, judged by what you
   right-clicked.
-- `command` runs through `sh -c` with `%f` (the first path), `%F` (all selected paths,
-  shell-quoted) and `%d` (the first path's folder).
+- `command` runs through `sh -c` with `%f` (the first path), `%F` (all selected paths) and
+  `%d` (the first path's folder). The paths reach the shell as arguments, never as part of the
+  command's text, so a file name can't run anything, and each stays one word with or without
+  quotes around the placeholder.
 - The folder is rescanned every time a menu opens, so edits show up without a restart;
   a malformed file is skipped with a warning instead of breaking the rest.
 

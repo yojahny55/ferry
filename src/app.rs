@@ -3229,13 +3229,9 @@ impl App {
                     return;
                 };
                 let name = def.name.clone();
-                let command = actions::expand(def, &paths);
+                let mut command = actions::command(def, &paths);
                 self.job(name.clone(), move || {
-                    let out = Command::new("sh")
-                        .arg("-c")
-                        .arg(&command)
-                        .output()
-                        .map_err(|e| format!("{name}: {e}"))?;
+                    let out = command.output().map_err(|e| format!("{name}: {e}"))?;
                     if out.status.success() {
                         return Ok(tr("Action '%1' finished").replace("%1", &name));
                     }
