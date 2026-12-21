@@ -9,7 +9,7 @@ use std::time::Duration;
 use image::codecs::gif::GifDecoder;
 use image::codecs::webp::WebPDecoder;
 use image::metadata::LoopCount;
-use image::{AnimationDecoder, RgbaImage};
+use image::{AnimationDecoder, Frame, Frames, ImageDecoder, RgbaImage};
 
 /// A decoded animation: frames in display order, how long each is shown, and whether it loops.
 pub struct Anim {
@@ -21,6 +21,9 @@ pub struct Anim {
 /// Decode caps; a file over either keeps its static thumbnail instead.
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_FRAMES: usize = 300;
+/// What all the decoded frames together may take. Each frame is a full canvas of RGBA, so a
+/// small file can still expand enormously; the frames are counted against this as they decode.
+const MAX_DECODED: u64 = 256 * 1024 * 1024;
 /// A GIF delay of 0 means "as fast as possible"; browsers settle on 100 ms, so we do too.
 const MIN_DELAY: Duration = Duration::from_millis(100);
 
@@ -31,21 +34,48 @@ pub fn supports(path: &Path) -> bool {
         .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "gif" | "webp"))
 }
 
-/// Whether an animation of this size is worth decoding at all.
-fn capped(frames: usize, bytes: u64) -> bool {
-    frames <= MAX_FRAMES && bytes <= MAX_BYTES
+/// How many frames of a `width`×`height` canvas fit the caps; 0 when not even one does.
+fn frame_budget(width: u32, height: u32) -> usize {
+    let per_frame = u64::from(width) * u64::from(height) * 4;
+    if per_frame == 0 {
+        return 0;
+    }
+    (MAX_DECODED / per_frame).min(MAX_FRAMES as u64) as usize
+}
+
+/// Decodes frames one at a time, giving up as soon as there are more than `budget`: nothing
+/// past the cap is ever decoded.
+fn take_frames(frames: Frames<'_>, budget: usize) -> Option<Vec<Frame>> {
+    // Not even one frame fits: don't decode one to find out.
+    if budget == 0 {
+        return None;
+    }
+    let mut out = Vec::new();
+    for frame in frames {
+        out.push(frame.ok()?);
+        if out.len() > budget {
+            return None;
+        }
+    }
+    Some(out)
 }
 
 /// Decode a GIF or an animated WebP. Anything else — plain images, one-shot WebPs, files over
 /// the caps, unreadable bytes — is `None`, and the caller keeps the static preview.
 pub fn load(path: &Path) -> Option<Anim> {
-    let bytes = std::fs::metadata(path).ok()?.len();
+    if std::fs::metadata(path).ok()?.len() > MAX_BYTES {
+        return None;
+    }
     let mut reader = BufReader::new(File::open(path).ok()?);
     let (frames, loop_) = match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
         "gif" => {
             let decoder = GifDecoder::new(&mut reader).ok()?;
             let looping = matches!(decoder.loop_count(), LoopCount::Infinite);
-            (decoder.into_frames().collect_frames().ok()?, looping)
+            let (w, h) = decoder.dimensions();
+            (
+                take_frames(decoder.into_frames(), frame_budget(w, h))?,
+                looping,
+            )
         }
         "webp" => {
             let decoder = WebPDecoder::new(&mut reader).ok()?;
@@ -53,11 +83,15 @@ pub fn load(path: &Path) -> Option<Anim> {
                 return None;
             }
             let looping = matches!(decoder.loop_count(), LoopCount::Infinite);
-            (decoder.into_frames().collect_frames().ok()?, looping)
+            let (w, h) = decoder.dimensions();
+            (
+                take_frames(decoder.into_frames(), frame_budget(w, h))?,
+                looping,
+            )
         }
         _ => return None,
     };
-    if frames.is_empty() || !capped(frames.len(), bytes) {
+    if frames.is_empty() {
         return None;
     }
     let mut anim = Anim {
@@ -117,11 +151,29 @@ mod tests {
     }
 
     #[test]
-    fn capped_refuses_huge_animations() {
-        assert!(capped(1, 0));
-        assert!(capped(MAX_FRAMES, MAX_BYTES));
-        assert!(!capped(MAX_FRAMES + 1, MAX_BYTES));
-        assert!(!capped(1, MAX_BYTES + 1));
+    fn frame_budget_counts_decoded_size() {
+        assert_eq!(frame_budget(4, 3), MAX_FRAMES);
+        assert_eq!(frame_budget(1920, 1080), 32);
+        assert_eq!(frame_budget(0, 10), 0);
+        // A canvas of 65535×65535 (17 GB a frame) doesn't fit even once.
+        assert_eq!(frame_budget(65535, 65535), 0);
+    }
+
+    #[test]
+    fn a_tiny_gif_with_a_giant_canvas_is_refused_without_decoding() {
+        let dir = temp_dir("giant");
+        let path = dir.join("giant.gif");
+        // A 1×1 image placed on a 65535×65535 logical screen: decoding even one frame would
+        // allocate the whole canvas, about 17 GB.
+        let mut gif = b"GIF89a\xff\xff\xff\xff\x00\x00\x00".to_vec();
+        gif.extend_from_slice(b"\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00");
+        gif.extend_from_slice(b"\x02\x02\x44\x01\x00\x3b");
+        std::fs::write(&path, gif).unwrap();
+        // The file is a valid GIF; it is refused for its size, not for being unreadable.
+        let decoder = GifDecoder::new(BufReader::new(File::open(&path).unwrap())).unwrap();
+        assert_eq!(decoder.dimensions(), (65535, 65535));
+        assert!(load(&path).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
