@@ -2019,6 +2019,11 @@ impl App {
         cut: bool,
         dest_pane: bool,
     ) {
+        // Every paste, drop and move lands here, whichever pane or route it came from; a
+        // network folder (as source or destination) is read-only until Ferry writes via GVfs.
+        if gvfs::is_uri(&dir) || paths.iter().any(|p| gvfs::is_uri(p)) {
+            return self.error(tr("Read-only network view"));
+        }
         self.busy += 1;
         self.status = Some((label, false));
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
@@ -3446,6 +3451,9 @@ impl App {
     /// records the copy; text opens the New Text File dialog filled with it; links are saved
     /// as shortcut files — the address is written down, never fetched.
     fn accept_drop(&mut self, dropped: crate::dnd::Dropped) {
+        if self.uri.is_some() {
+            return self.error(tr("Read-only network view"));
+        }
         match crate::dnd::classify(&dropped) {
             crate::dnd::DropKind::Paths => self.paste(dropped.paths, false),
             crate::dnd::DropKind::Text => {
@@ -9516,6 +9524,32 @@ mod gvfs_tests {
             "{:?}",
             app.status
         );
+
+        // Routes that skip `apply`: a drop from another app into the network view, and a
+        // paste whose destination is a network folder (the other split pane's).
+        let file = root.join("local.txt");
+        std::fs::write(&file, "x").unwrap();
+        let read_only = |app: &App| {
+            app.status
+                .as_ref()
+                .is_some_and(|(msg, bad)| *bad && msg == "Read-only network view")
+        };
+        app.status = None;
+        app.accept_drop(crate::dnd::Dropped {
+            paths: vec![],
+            links: vec!["https://example.org/x".into()],
+            text: String::new(),
+        });
+        assert!(read_only(&app) && app.busy == 0);
+        app.status = None;
+        app.paste_job(
+            "Copying…".into(),
+            vec![file.clone()],
+            PathBuf::from("smb://server/share"),
+            false,
+            true,
+        );
+        assert!(read_only(&app) && app.busy == 0, "{:?}", app.status);
 
         // Opening a folder inside the share asks gio again; the stub refuses it and the
         // pane keeps showing the share.
