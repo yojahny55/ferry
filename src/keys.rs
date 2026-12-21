@@ -282,6 +282,11 @@ pub fn defaults() -> Vec<Binding> {
             chord: chord(false, false, true, Left),
         },
         Binding {
+            id: "back_alt",
+            description: "Back",
+            chord: chord(false, false, false, Backspace),
+        },
+        Binding {
             id: "forward",
             description: "Forward",
             chord: chord(false, false, true, Right),

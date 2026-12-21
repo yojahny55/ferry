@@ -3593,7 +3593,7 @@ impl App {
     fn binding_action(&mut self, id: &str) -> Option<Action> {
         match id {
             "up" => Some(Action::Up),
-            "back" => Some(Action::Back),
+            "back" | "back_alt" => Some(Action::Back),
             "forward" => Some(Action::Forward),
             "home" => Some(Action::Go(files::home())),
             "open" => Some(Action::Open),
@@ -9258,6 +9258,23 @@ mod keymap_tests {
             physical_key: Some(key),
             repeat: false,
         }]
+    }
+
+    #[test]
+    fn backspace_goes_back() {
+        let dir = std::env::temp_dir().join(format!("ferry-keys-back-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("inner")).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, dir.clone(), None);
+        settle(&ctx, &mut app);
+        app.go(dir.join("inner"), None, true);
+        settle(&ctx, &mut app);
+        assert_eq!(app.cwd, dir.join("inner"));
+        frame(&ctx, &mut app, chord(Key::Backspace, Modifiers::NONE));
+        settle(&ctx, &mut app);
+        assert_eq!(app.cwd, dir, "Backspace went back");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
