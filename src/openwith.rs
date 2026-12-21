@@ -11,6 +11,8 @@ pub struct App {
     pub id: String,
     pub name: String,
     pub default: bool,
+    /// Its desktop file: `gio launch` takes the file's path, not the id.
+    pub file: PathBuf,
 }
 
 /// The file's MIME type and the apps that claim it, ready for the dialog.
@@ -19,13 +21,19 @@ pub fn apps(path: &Path) -> Result<(String, Vec<App>), String> {
     let out = gio_mime(&mime)?;
     let (default, registered, recommended) = parse_mime(&out);
     let ids = candidates(&registered, &recommended);
+    let (dirs, locale) = (app_dirs(), locale());
     Ok((
         mime,
         ids.into_iter()
-            .map(|id| App {
-                name: app_name(&id),
-                default: Some(&id) == default.as_ref(),
-                id,
+            // An id whose desktop file can't be found can't be launched: leave it out.
+            .filter_map(|id| {
+                let file = desktop_file(&id, &dirs)?;
+                Some(App {
+                    name: app_name_in(&id, &file, &locale),
+                    default: Some(&id) == default.as_ref(),
+                    file,
+                    id,
+                })
             })
             .collect(),
     ))
@@ -40,7 +48,7 @@ pub fn set_default(mime: &str, app_id: &str) -> Result<(), String> {
     if status.success() {
         Ok(())
     } else {
-        Err(status.to_string())
+        Err(tr("Couldn't make it the default app"))
     }
 }
 
@@ -120,35 +128,47 @@ fn candidates(registered: &[String], recommended: &[String]) -> Vec<String> {
     }
 }
 
-/// The human name of a desktop-file id, in the user's locale.
-fn app_name(id: &str) -> String {
-    let locale = std::env::var("LANG")
+/// The user's locale as desktop files spell it: "es_ES" from LANG=es_ES.UTF-8.
+fn locale() -> String {
+    std::env::var("LANG")
         .ok()
-        .and_then(|l| l.split('.').next().map(|s| s.to_string()))
-        .unwrap_or_default();
-    app_name_in(id, &locale, &app_dirs())
+        .and_then(|l| l.split(['.', '@']).next().map(|s| s.to_string()))
+        .unwrap_or_default()
 }
 
-/// First existing `<dir>/<id>` file wins: `Name[<locale>]=`, then
-/// `Name[<lang>]=`, then `Name=`. No file or no name: the id without .desktop.
-fn app_name_in(id: &str, locale: &str, dirs: &[PathBuf]) -> String {
-    let lang = locale.split('-').next().unwrap_or(locale);
+/// The desktop file for an id: the first `<dir>/<id>`, or, as the spec allows, `<dir>/a/b.desktop`
+/// for an id "a-b.desktop".
+fn desktop_file(id: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    dirs.iter()
+        .flat_map(|d| [d.join(id), d.join(id.replacen('-', "/", 1))])
+        .find(|p| p.is_file())
+}
+
+/// The app's human name from its desktop file's [Desktop Entry] section: `Name[es_ES]=`, then
+/// `Name[es]=`, then `Name=`. No name: the id without .desktop.
+fn app_name_in(id: &str, file: &Path, locale: &str) -> String {
+    let lang = locale.split('_').next().unwrap_or(locale);
     let wanted = [
         format!("Name[{locale}]="),
         format!("Name[{lang}]="),
         "Name=".to_string(),
     ];
-    let path = dirs.iter().map(|d| d.join(id)).find(|p| p.is_file());
-    if let Some(file) = path.and_then(|p| std::fs::read_to_string(p).ok()) {
-        // Each preference in turn across the whole file: a `Name=` line usually
-        // comes first, and must not hide a later `Name[locale]=`.
-        for prefix in wanted.iter() {
-            for line in file.lines() {
-                if let Some(value) = line.strip_prefix(prefix).map(|s| s.trim())
-                    && !value.is_empty()
-                {
-                    return value.to_string();
-                }
+    let text = std::fs::read_to_string(file).unwrap_or_default();
+    // Only the main section: actions ([Desktop Action new-window]) have names of their own.
+    let entry: Vec<&str> = text
+        .lines()
+        .skip_while(|l| l.trim() != "[Desktop Entry]")
+        .skip(1)
+        .take_while(|l| !l.trim_start().starts_with('['))
+        .collect();
+    // Each preference in turn across the section: a `Name=` line usually comes first, and
+    // must not hide a later `Name[locale]=`.
+    for prefix in wanted.iter() {
+        for line in &entry {
+            if let Some(value) = line.strip_prefix(prefix.as_str()).map(|s| s.trim())
+                && !value.is_empty()
+            {
+                return value.to_string();
             }
         }
     }
@@ -240,18 +260,33 @@ mod tests {
     fn app_name_reads_the_localised_name() {
         let dir = std::env::temp_dir().join(format!("ferry-openwith-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("kde")).unwrap();
+        let file = dir.join("x.desktop");
         std::fs::write(
-            dir.join("x.desktop"),
-            "Name=Base Player\nName[es]=Reproductor base\nName[fr]=Lecteur de base\n",
+            &file,
+            "[Desktop Entry]\nName=Base Player\nName[es]=Reproductor base\n\
+             Name[fr]=Lecteur de base\n\n[Desktop Action new]\nName[pt]=Nova janela\n",
         )
         .unwrap();
-        let dirs = [dir.clone()];
-        assert_eq!(app_name_in("x.desktop", "es", &dirs), "Reproductor base");
-        assert_eq!(app_name_in("x.desktop", "fr", &dirs), "Lecteur de base");
-        assert_eq!(app_name_in("x.desktop", "en", &dirs), "Base Player");
+        // LANG=es_ES.UTF-8 comes in as "es_ES" and falls back to Name[es].
+        assert_eq!(app_name_in("x.desktop", &file, "es_ES"), "Reproductor base");
+        assert_eq!(app_name_in("x.desktop", &file, "fr"), "Lecteur de base");
+        // An action's own name is never the app's.
+        assert_eq!(app_name_in("x.desktop", &file, "pt_BR"), "Base Player");
         // No name at all, or no file: the id, without the .desktop.
-        assert_eq!(app_name_in("ghost.desktop", "en", &dirs), "ghost");
+        assert_eq!(
+            app_name_in("ghost.desktop", &dir.join("ghost.desktop"), "en"),
+            "ghost"
+        );
+        // The file is found directly or through the id's first dash, as the spec allows.
+        std::fs::write(dir.join("kde/viewer.desktop"), "").unwrap();
+        let dirs = [dir.clone()];
+        assert_eq!(desktop_file("x.desktop", &dirs), Some(file));
+        assert_eq!(
+            desktop_file("kde-viewer.desktop", &dirs),
+            Some(dir.join("kde/viewer.desktop"))
+        );
+        assert_eq!(desktop_file("ghost.desktop", &dirs), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

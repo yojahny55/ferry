@@ -6074,7 +6074,7 @@ impl App {
                 // Launch what was picked first; a failed default change must not keep it
                 // from opening, so the default is a separate background job.
                 let mut command = Command::new("gio");
-                command.args(["launch", &app.id]).arg(&path);
+                command.arg("launch").arg(&app.file).arg(&path);
                 self.launch(
                     command,
                     path.file_name()

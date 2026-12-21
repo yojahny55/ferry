@@ -357,5 +357,6 @@
     "one": "%n línea de tu archivo de atajos fue ignorada",
     "other": "%n líneas de tu archivo de atajos fueron ignoradas"
   },
-  "Read-only network view": "Vista de red de solo lectura"
+  "Read-only network view": "Vista de red de solo lectura",
+  "Couldn't make it the default app": "No se pudo hacer la aplicación predeterminada"
 }
