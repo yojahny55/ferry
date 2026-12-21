@@ -281,7 +281,8 @@ enum Loaded {
         pane: PaneId,
         k: usize,
         path: PathBuf,
-        result: std::io::Result<Vec<String>>,
+        /// Each name, and whether it is a folder.
+        result: std::io::Result<Vec<(String, bool)>>,
     },
     /// The once-a-second look at whether the shown folder changed. `sig` is the same cheap
     /// fingerprint `Pane::sig` keeps, read in the same breath as the mtime; `None` when the
@@ -386,6 +387,9 @@ pub struct Pane {
     /// Miller columns beyond the first: the folder each deeper column shows and its names,
     /// sorted folders-first, read in the background. Dropped when the folder itself changes.
     columns_cache: HashMap<usize, (PathBuf, Vec<String>)>,
+    /// Which of those columns' rows are folders, as their reads found them: the rows and
+    /// `is_folder` look here rather than asking the disk every frame.
+    column_dirs: HashSet<PathBuf>,
     /// A once-a-second look at the folder is already running.
     checking: bool,
     /// What the folder looked like at the last load, as a cheap fingerprint of its names;
@@ -427,6 +431,7 @@ impl Pane {
             loading: None,
             checking: false,
             columns_cache: HashMap::new(),
+            column_dirs: HashSet::new(),
             sig: None,
             monitor_at: 0.0,
         }
@@ -1037,6 +1042,7 @@ impl App {
         };
         // The new folder replaces the old one's chain; the columns view starts over.
         target.columns_cache.clear();
+        target.column_dirs.clear();
         let (sort, ascending) = (target.sort, target.ascending);
         // The borrow ends here: the pane is stamped through a fresh lookup.
         match pane {
@@ -1328,6 +1334,20 @@ impl App {
 
     /// The selection in view order, or the file under the cursor when nothing is selected.
     fn targets(&self) -> Vec<PathBuf> {
+        // A selection in a deeper column isn't in the first column's rows, and the cursor
+        // still points at its parent folder there: act on the selection itself.
+        if self.mode == ViewMode::Columns {
+            let mut deeper: Vec<PathBuf> = self
+                .selected
+                .iter()
+                .filter(|p| self.index_of(p).is_none())
+                .cloned()
+                .collect();
+            if !deeper.is_empty() {
+                deeper.sort();
+                return deeper;
+            }
+        }
         let chosen: Vec<PathBuf> = self
             .view
             .iter()
@@ -1473,8 +1493,8 @@ impl App {
                 files::sort(&mut entries, SortKey::Name, true);
                 entries
                     .iter()
-                    .map(|e| e.name.clone())
-                    .collect::<Vec<String>>()
+                    .map(|e| (e.name.clone(), e.is_dir))
+                    .collect::<Vec<(String, bool)>>()
             });
             let _ = tx.send(Loaded::Column {
                 pane,
@@ -1492,7 +1512,7 @@ impl App {
         id: PaneId,
         k: usize,
         path: PathBuf,
-        result: std::io::Result<Vec<String>>,
+        result: std::io::Result<Vec<(String, bool)>>,
     ) {
         let alive = match id {
             PaneId::Tab(i) => i < self.tabs.len(),
@@ -1511,7 +1531,10 @@ impl App {
             PaneId::Split => (0, std::mem::replace(&mut self.active_pane, true)),
         };
         if let Ok(entries) = result {
-            self.columns_cache.insert(k, (path, entries));
+            self.column_dirs
+                .extend(entries.iter().filter(|e| e.1).map(|e| path.join(&e.0)));
+            let names = entries.into_iter().map(|e| e.0).collect();
+            self.columns_cache.insert(k, (path, names));
         }
         self.active_tab = was_tab;
         self.active_pane = was_pane;
@@ -2024,7 +2047,7 @@ impl App {
 
     /// Whether a path in the shown folder is a folder, from the listing rather than the disk.
     fn is_folder(&self, path: &Path) -> bool {
-        self.entries.iter().any(|e| e.is_dir && e.path == path)
+        self.entries.iter().any(|e| e.is_dir && e.path == path) || self.column_dirs.contains(path)
     }
 
     fn open(&mut self, path: PathBuf) {
@@ -4711,7 +4734,7 @@ impl App {
             return;
         };
         let path = base.join(name);
-        let is_dir = path.is_dir();
+        let is_dir = self.column_dirs.contains(&path);
         let e = Entry {
             name: name.to_string(),
             path: path.clone(),
@@ -4779,11 +4802,10 @@ impl App {
                 self.select_col(k, row, Modifiers::NONE);
             }
             let paths = self.targets();
-            let folders: Vec<PathBuf> = self
-                .entries
+            let folders: Vec<PathBuf> = paths
                 .iter()
-                .filter(|e| e.is_dir && paths.contains(&e.path))
-                .map(|e| e.path.clone())
+                .filter(|p| self.is_folder(p))
+                .cloned()
                 .collect();
             egui::DragAndDrop::set_payload(&resp.ctx, Dragged { paths, folders });
         }
@@ -7423,6 +7445,43 @@ mod columns_tests {
         std::fs::create_dir_all(dir.join("a/b")).unwrap();
         std::fs::write(dir.join("a/one"), "1").unwrap();
         std::fs::write(dir.join("file"), "x").unwrap();
+    }
+
+    #[test]
+    fn actions_in_a_deeper_column_hit_its_item_not_the_parent() {
+        let dir = std::env::temp_dir().join(format!("ferry-cols-target-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        tree(&dir);
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, dir.clone(), None);
+        settle(&ctx, &mut app);
+        app.mode = ViewMode::Columns;
+        settle(&ctx, &mut app);
+        app.click(app.col_view(0)[0], Modifiers::NONE);
+        settle(&ctx, &mut app);
+
+        // Clicking "one" inside "a" makes it the target: Delete or Rename must not reach "a".
+        let one = app
+            .col_view(1)
+            .iter()
+            .position(|&i| app.columns_cache[&1].1[i] == "one")
+            .unwrap();
+        app.click_col(1, one, Modifiers::NONE);
+        assert_eq!(app.targets(), vec![dir.join("a/one")]);
+
+        // A folder there is known as one, so opening it browses into it inside Ferry
+        // rather than handing it to the desktop's default app.
+        let b = app
+            .col_view(1)
+            .iter()
+            .position(|&i| app.columns_cache[&1].1[i] == "b")
+            .unwrap();
+        app.click_col(1, b, Modifiers::NONE);
+        assert!(app.is_folder(&dir.join("a/b")) && !app.is_folder(&dir.join("a/one")));
+        app.apply(Action::Open);
+        settle(&ctx, &mut app);
+        assert_eq!(app.cwd, dir.join("a/b"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
