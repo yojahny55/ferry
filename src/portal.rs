@@ -82,7 +82,14 @@ fn file_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
     // A host may come first ("file://localhost/home"); the path starts at the next slash.
     let rest = &rest[rest.find('/')?..];
-    let bytes = rest.as_bytes();
+    Some(PathBuf::from(
+        <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(percent_decode(rest)),
+    ))
+}
+
+/// The bytes a URI's text stands for, with %XX escapes decoded; a stray % stays as written.
+pub fn percent_decode(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -100,9 +107,7 @@ fn file_path(uri: &str) -> Option<PathBuf> {
             i += 1;
         }
     }
-    Some(PathBuf::from(
-        <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(out),
-    ))
+    out
 }
 
 /// Serves `org.freedesktop.FileManager1` on the session bus: it's how a browser's "Show in

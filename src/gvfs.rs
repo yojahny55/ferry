@@ -21,16 +21,6 @@ pub fn classify_uri(input: &str) -> Option<&'static str> {
     None
 }
 
-/// Joins a folder URI and a child name the way `Gio::file_resolve_relative_path` does:
-/// a trailing slash on the folder never becomes a double one.
-pub fn uri_join(base: &str, name: &str) -> String {
-    if base.ends_with('/') {
-        format!("{base}{name}")
-    } else {
-        format!("{base}/{name}")
-    }
-}
-
 /// One entry of a `gio list -l -h` listing, with the child's full URI ready to browse.
 #[derive(Debug)]
 pub struct Listing {
@@ -41,24 +31,27 @@ pub struct Listing {
     pub uri: String,
 }
 
-/// Parses `gio list -l -h <uri>` output: one line per entry, fields separated by tabs
-/// (name, size, type-in-parens). Names containing tabs are cut off by gio itself; a
-/// malformed line is skipped rather than failing the whole listing.
-pub fn parse_listing(out: &str, base_uri: &str) -> Vec<Listing> {
+/// Parses `gio list -l -h -u <uri>` output: one line per entry, tab-separated (the child's
+/// URI, size, type in parens). URIs come percent-encoded, so a name with a tab, a newline, a
+/// `%` or a `#` can't break the line or the address; the shown name is the URI's last part,
+/// decoded. A malformed line is skipped rather than failing the whole listing.
+pub fn parse_listing(out: &str) -> Vec<Listing> {
     let mut entries = Vec::new();
     for line in out.lines() {
         let mut f = line.split('\t');
-        let (Some(name), Some(size), Some(kind)) = (f.next(), f.next(), f.next()) else {
+        let (Some(uri), Some(size), Some(kind)) = (f.next(), f.next(), f.next()) else {
             continue;
         };
-        if name.is_empty() {
+        let last = uri.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+        let name = String::from_utf8_lossy(&crate::portal::percent_decode(last)).into_owned();
+        if name.is_empty() || !uri.contains("://") {
             continue;
         }
         entries.push(Listing {
-            name: name.to_owned(),
+            name,
             is_dir: kind == "(directory)",
             size: size.parse().ok(),
-            uri: uri_join(base_uri, name),
+            uri: uri.to_owned(),
         });
     }
     entries
@@ -67,7 +60,7 @@ pub fn parse_listing(out: &str, base_uri: &str) -> Vec<Listing> {
 /// Lists one folder through `gio`, blocking. The error is a message for the status bar.
 pub fn list(gio_bin: &str, uri: &str) -> Result<Vec<Listing>, String> {
     let out = Command::new(gio_bin)
-        .args(["list", "-l", "-h", uri])
+        .args(["list", "-l", "-h", "-u", uri])
         .output()
         .map_err(|e| format!("gio: {e}"))?;
     if !out.status.success() {
@@ -80,7 +73,7 @@ pub fn list(gio_bin: &str, uri: &str) -> Result<Vec<Listing>, String> {
         });
     }
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
-    Ok(parse_listing(&text, uri))
+    Ok(parse_listing(&text))
 }
 
 /// Builds the `Entry` for one listing line. The path holds the child's URI text, not a
@@ -136,19 +129,6 @@ mod tests {
     }
 
     #[test]
-    fn joins_without_double_slashes() {
-        assert_eq!(
-            uri_join("smb://server/share", "docs"),
-            "smb://server/share/docs"
-        );
-        assert_eq!(
-            uri_join("smb://server/share/", "docs"),
-            "smb://server/share/docs"
-        );
-        assert_eq!(uri_join("sftp://host/", "x"), "sftp://host/x");
-    }
-
-    #[test]
     fn parents_stop_at_the_share_root() {
         assert_eq!(
             uri_parent("smb://server/share/docs"),
@@ -169,29 +149,36 @@ mod tests {
 
     #[test]
     fn parses_gio_list_output() {
-        // Verbatim from `gio list -l -h`: name, size, (type), tab-separated.
-        let out = "documents\t-\t(directory)\nnotes.txt\t4096\t(regular)\t\nphoto.jpg\t102400\t(regular)\n";
-        let entries = parse_listing(out, "smb://server/share");
+        // Verbatim from `gio list -l -h -u`: URI, size, (type), tab-separated.
+        let out = "smb://server/share/documents\t-\t(directory)\n\
+                   smb://server/share/notes.txt\t4096\t(regular)\t\n\
+                   smb://server/share/100%25%20sure%23%09x.jpg\t102400\t(regular)\n";
+        let entries = parse_listing(out);
         assert_eq!(entries.len(), 3);
         assert_eq!(entries[0].name, "documents");
         assert!(entries[0].is_dir);
         assert_eq!(entries[0].uri, "smb://server/share/documents");
         assert!(!entries[1].is_dir);
         assert_eq!(entries[1].size, Some(4096));
-        assert_eq!(entries[2].size, Some(102400));
+        // The name is decoded for showing; the URI stays encoded for gio.
+        assert_eq!(entries[2].name, "100% sure#\tx.jpg");
+        assert_eq!(
+            entries[2].uri,
+            "smb://server/share/100%25%20sure%23%09x.jpg"
+        );
     }
 
     #[test]
     fn skips_malformed_and_empty_lines() {
-        let out = "good.txt\t10\t(regular)\nnosize\n\t-\t(regular)\n";
-        let entries = parse_listing(out, "ftp://host");
+        let out = "ftp://host/good.txt\t10\t(regular)\nnosize\n\t-\t(regular)\n";
+        let entries = parse_listing(out);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "good.txt");
     }
 
     #[test]
     fn empty_listing_is_empty() {
-        assert!(parse_listing("", "smb://server/share").is_empty());
+        assert!(parse_listing("").is_empty());
     }
 
     #[test]
@@ -201,13 +188,24 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ferry-gvfs-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("inner")).unwrap();
         std::fs::write(dir.join("a.txt"), b"hi").unwrap();
+        // Names that broke the old name-based parsing: they must list as themselves.
+        for odd in ["100%", "x#y", "tab\tname", "new\nline"] {
+            std::fs::write(dir.join(odd), b"x").unwrap();
+        }
         let uri = format!("file://{}", dir.display());
         let entries = list("gio", &uri).expect("gio should list a local folder");
         let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         assert!(names.contains(&"inner") && names.contains(&"a.txt"));
+        for odd in ["100%", "x#y", "tab\tname", "new\nline"] {
+            assert!(names.contains(&odd), "{odd:?} listed as itself: {names:?}");
+            // And its URI reaches the same file again through gio.
+            let e = entries.iter().find(|e| e.name == odd).unwrap();
+            let back = Command::new("gio").args(["info", &e.uri]).output().unwrap();
+            assert!(back.status.success(), "{} opens", e.uri);
+        }
         let inner = entries.iter().find(|e| e.name == "inner").unwrap();
         assert!(inner.is_dir);
-        assert_eq!(inner.uri, format!("{uri}/inner"));
+        assert!(inner.uri.ends_with("/inner"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

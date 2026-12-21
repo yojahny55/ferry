@@ -9470,7 +9470,7 @@ mod gvfs_tests {
         let script = root.join("gio-stub.sh");
         std::fs::write(
             &script,
-            "#!/bin/sh\nif [ \"$4\" = \"smb://server/share\" ]; then\n  printf 'documents\\t-\\t(directory)\\nnotes.txt\\t4096\\t(regular)\\n'\nelse\n  echo \"gio: $4: not handled by the stub\" >&2\n  exit 1\nfi\n",
+            "#!/bin/sh\nif [ \"$5\" = \"smb://server/share\" ]; then\n  printf 'smb://server/share/documents\\t-\\t(directory)\\nsmb://server/share/notes.txt\\t4096\\t(regular)\\n'\nelse\n  echo \"gio: $5: not handled by the stub\" >&2\n  exit 1\nfi\n",
         )
         .unwrap();
         #[cfg(unix)]
