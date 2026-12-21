@@ -19,6 +19,8 @@ All notable changes to Ferry are documented here. The format follows
 - Custom actions: a `*.action` file in `~/.config/ferry/actions/` adds an entry to the
   right-click menu that runs your shell command on the selection, with `%f`, `%F` and `%d`
   placeholders for paths.
+- Animated previews: in the details view zoomed past 150%, the file under the cursor plays as an
+  animation when it is a GIF or an animated WebP; everything else keeps its static thumbnail.
 
 ### Changed
 

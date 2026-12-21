@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, Event, FontId, Galley, Key, Layout, Margin,
@@ -202,8 +202,25 @@ struct Load {
     free: Option<u64>,
 }
 
+/// A GIF or animated WebP playing in the preview: the decoded frames as textures, one shown
+/// at a time, advancing on its own delays.
+struct AnimPlay {
+    path: PathBuf,
+    anim: crate::anim::Anim,
+    colors: Vec<egui::ColorImage>,
+    handle: egui::TextureHandle,
+    start: Instant,
+    shown: usize,
+}
+
 enum Loaded {
     Dir(Load),
+    /// A decoded GIF/WebP animation for the preview; `None` when the file is not animated
+    /// or over the decoding caps, and the static thumbnail stays.
+    Anim {
+        path: PathBuf,
+        anim: Option<crate::anim::Anim>,
+    },
     /// A columns-view column's folder arrived: the folder's names, sorted folders-first.
     Column {
         pane: PaneId,
@@ -517,6 +534,13 @@ pub struct App {
     /// Set when a drag left for another app: egui never sees that button release.
     release_pointer: bool,
     thumbs: crate::thumbs::Thumbs,
+    /// The animated GIF/WebP playing in the preview; only one plays at a time.
+    anim: Option<AnimPlay>,
+    /// The file whose animation is being decoded right now, so previews don't stack decodes.
+    anim_loading: Option<PathBuf>,
+    /// When an animation was last asked for, so two panes showing different animations
+    /// can't trade decodes back and forth.
+    anim_switched: Option<Instant>,
     /// Where settings are kept, and what was last written there; tests run without one.
     settings_file: Option<PathBuf>,
     saved_settings: String,
@@ -618,6 +642,9 @@ impl App {
             dnd: None,
             release_pointer: false,
             thumbs: crate::thumbs::Thumbs::new(ctx),
+            anim: None,
+            anim_loading: None,
+            anim_switched: None,
             settings_file: None,
             saved_settings: String::new(),
             editor: None,
@@ -4510,6 +4537,23 @@ impl App {
             return None;
         }
         let (path, modified) = (e.path.clone(), e.modified);
+        // Details zoomed past 150%: the file under the cursor plays when it is an animated
+        // GIF or WebP; every other row, and the whole grid, keeps its static thumbnail.
+        if self.mode == ViewMode::Details
+            && self.zoom_list >= 1.5
+            && self.cursor == Some(i)
+            && crate::anim::supports(&path)
+        {
+            if let Some(play) = self.anim.as_ref().filter(|a| a.path == path) {
+                let size = play.handle.size_vec2();
+                let scale = (slot.width() / size.x).min(slot.height() / size.y);
+                return Some((
+                    play.handle.id(),
+                    Rect::from_center_size(slot.center(), size * scale),
+                ));
+            }
+            self.anim_request(&path);
+        }
         let pixels = slot.width().max(slot.height()) * ui.ctx().pixels_per_point();
         let texture = self.thumbs.get(&path, modified, pixels)?;
         let size = texture.size_vec2();
@@ -4518,6 +4562,27 @@ impl App {
             texture.id(),
             Rect::from_center_size(slot.center(), size * scale),
         ))
+    }
+
+    /// Start decoding the animation of a previewed file: one decode at a time, and at most
+    /// one per second, so rows and panes can't stack or trade decodes while it loads.
+    fn anim_request(&mut self, path: &Path) {
+        if self.anim_loading.is_some()
+            || self.anim.as_ref().is_some_and(|a| a.path == path)
+            || self
+                .anim_switched
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+        {
+            return;
+        }
+        self.anim_switched = Some(Instant::now());
+        self.anim_loading = Some(path.to_path_buf());
+        let (tx, ctx, path) = (self.load_tx.clone(), self.ctx.clone(), path.to_path_buf());
+        std::thread::spawn(move || {
+            let anim = crate::anim::load(&path);
+            let _ = tx.send(Loaded::Anim { path, anim });
+            ctx.request_repaint();
+        });
     }
 
     /// Paints selection, hover and cursor behind a file; returns (selected, opacity).
@@ -5614,6 +5679,38 @@ impl App {
         while let Ok(loaded) = self.load_rx.try_recv() {
             match loaded {
                 Loaded::Dir(load) => self.loaded(load),
+                Loaded::Anim { path, anim } => {
+                    // Only the decode still awaited counts; a stale one is dropped.
+                    if self.anim_loading.as_deref() == Some(path.as_path()) {
+                        self.anim_loading = None;
+                        if let Some(anim) = anim.filter(|a| !a.frames.is_empty()) {
+                            let colors: Vec<_> = anim
+                                .frames
+                                .iter()
+                                .map(|f| {
+                                    egui::ColorImage::from_rgba_unmultiplied(
+                                        [f.width() as usize, f.height() as usize],
+                                        f.as_raw(),
+                                    )
+                                })
+                                .collect();
+                            let handle = ctx.load_texture(
+                                "ferry-anim",
+                                colors[0].clone(),
+                                egui::TextureOptions::LINEAR,
+                            );
+                            self.anim = Some(AnimPlay {
+                                path,
+                                anim,
+                                colors,
+                                handle,
+                                start: Instant::now(),
+                                shown: 0,
+                            });
+                            ctx.request_repaint();
+                        }
+                    }
+                }
                 Loaded::Column {
                     pane,
                     k,
@@ -5784,6 +5881,24 @@ impl App {
             }
         }
         let now = ctx.input(|i| i.time);
+        // Advance the playing animation and schedule its next frame; a one-shot animation
+        // stops asking once its last frame is up.
+        if let Some(play) = self.anim.as_mut() {
+            let idx = crate::anim::frame_index(&play.anim, play.start.elapsed());
+            if idx != play.shown {
+                play.handle
+                    .set(play.colors[idx].clone(), egui::TextureOptions::LINEAR);
+                play.shown = idx;
+            }
+            let last = play.anim.delays.len() - 1;
+            if play.anim.loop_ || idx < last {
+                // The moment the next frame comes due: this frame's delays add up to it.
+                let due: Duration = play.anim.delays[..=idx].iter().sum();
+                if let Some(left) = (play.start + due).checked_duration_since(Instant::now()) {
+                    ctx.request_repaint_after(left);
+                }
+            }
+        }
         let opacity = self.opacity();
         self.theme.set_opacity(ctx, opacity);
         let scale = self.scale();
@@ -8163,5 +8278,103 @@ mod custom_action_tests {
         );
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod anim_tests {
+    use super::*;
+    use egui::{Pos2, RawInput};
+
+    fn timed_frame(ctx: &egui::Context, app: &mut App, time: f64) {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 600.0))),
+            time: Some(time),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            app.poll(ui.ctx());
+            app.draw(ui);
+        });
+        out.textures_delta.clear();
+    }
+
+    /// A two-frame GIF, 150 ms per frame, looping: a 300 ms cycle, shorter than the window
+    /// the test watches, so the frame change is bound to be seen.
+    fn write_gif(path: &Path) {
+        use image::RgbaImage;
+        let frames: Vec<RgbaImage> = (0..2u8)
+            .map(|i| RgbaImage::from_pixel(4, 3, image::Rgba([i * 60, 0, 0, 255])))
+            .collect();
+        let file = std::fs::File::create(path).unwrap();
+        let mut encoder = image::codecs::gif::GifEncoder::new(file);
+        encoder
+            .encode_frames(frames.iter().map(|f| {
+                image::Frame::from_parts(f.clone(), 0, 0, image::Delay::from_numer_denom_ms(150, 1))
+            }))
+            .unwrap();
+        drop(encoder); // flush before the app reads the file back
+    }
+
+    #[test]
+    fn the_previewed_animation_loads_and_advances() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferry-anim-{:?}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let gif = dir.join("clip.gif");
+        write_gif(&gif);
+
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, dir.clone(), None);
+        let mut time = 0.0;
+        // The listing loads on a background thread.
+        for _ in 0..400 {
+            time += 0.05;
+            timed_frame(&ctx, &mut app, time);
+            if app.entries.len() == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.entries.len(), 1);
+        // Details zoomed past 150% is what turns playback on; the cursor picks the file.
+        app.zoom_list = 2.0;
+        app.cursor = Some(0);
+
+        // The decode runs on its own thread: keep drawing until the frames land.
+        let mut loaded = false;
+        for _ in 0..400 {
+            time += 0.05;
+            timed_frame(&ctx, &mut app, time);
+            if app.anim.as_ref().is_some_and(|a| a.path == gif) {
+                loaded = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(loaded, "the GIF decode reached the app");
+        let play = app.anim.as_ref().unwrap();
+        assert_eq!(play.anim.frames.len(), 2);
+        let shown = play.shown;
+
+        // Playback runs on the wall clock: the 300 ms cycle is shorter than the window, so a
+        // working animation must show its other frame at some sample.
+        let mut moved = false;
+        for _ in 0..100 {
+            time += 0.05;
+            timed_frame(&ctx, &mut app, time);
+            std::thread::sleep(Duration::from_millis(10));
+            if app.anim.as_ref().is_some_and(|a| a.shown != shown) {
+                moved = true;
+                break;
+            }
+        }
+        assert!(moved, "the animation advanced on its own");
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

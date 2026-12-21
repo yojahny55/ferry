@@ -1,6 +1,7 @@
 // ferry — a keyboard-first file manager that follows the Omarchy theme.
 
 mod actions;
+mod anim;
 mod app;
 mod archive;
 mod devices;
