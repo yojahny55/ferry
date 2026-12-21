@@ -16,6 +16,7 @@ use eframe::egui::{
 use crate::actions;
 use crate::devices::{self, Device};
 use crate::files::{self, Entry, Kind, SortKey};
+use crate::gvfs;
 use crate::i18n::{self, tr, trn};
 use crate::keys;
 use crate::search;
@@ -197,6 +198,36 @@ enum Action {
     },
 }
 
+/// Actions that read or write through the filesystem itself. On a GVfs location they get
+/// one clear refusal up front; left alone, the syscalls behind them would each answer
+/// "No such file or directory" for a URI. Navigation, selection, clipboard and opening
+/// through `xdg-open` are deliberately not here — those work on URIs already.
+fn disk_action(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::Trash
+            | Action::AskDelete
+            | Action::AskRename
+            | Action::AskBulkRename(_)
+            | Action::AskNewFolder
+            | Action::AskNewFile
+            | Action::Search
+            | Action::Extract { .. }
+            | Action::ExtractTo(_)
+            | Action::AskCompress
+            | Action::Properties(_)
+            | Action::SetExecutable(..)
+            | Action::Paste
+            | Action::PasteText(_)
+            | Action::Terminal
+            | Action::Reveal(_)
+            | Action::EditText(_)
+            | Action::AskWrite(_)
+            | Action::AddPlaces(_)
+            | Action::RunCustom { .. }
+    )
+}
+
 /// What is being dragged out of the folder view; `folders` is known from the listing, so the
 /// sidebar never has to touch the disk to tell.
 struct Dragged {
@@ -216,6 +247,8 @@ struct Load {
     pane: PaneId,
     generation: u64,
     path: PathBuf,
+    /// Set when the read went through `gio` for a GVfs location; the pane keeps it after.
+    uri: Option<String>,
     select: Option<PathBuf>,
     history: bool,
     fresh: bool,
@@ -320,6 +353,8 @@ enum Loaded {
 /// derefs to it, which puts it in a public interface even though nothing names it outside.
 pub struct Pane {
     cwd: PathBuf,
+    /// Set when `cwd` is a GVfs location (`smb://…`) read through `gio` instead of the disk.
+    uri: Option<String>,
     back: Vec<PathBuf>,
     forward: Vec<PathBuf>,
     entries: Vec<Entry>,
@@ -365,6 +400,7 @@ impl Pane {
     fn new(start: PathBuf) -> Self {
         Pane {
             cwd: start,
+            uri: None,
             back: Vec::new(),
             forward: Vec::new(),
             entries: Vec::new(),
@@ -601,6 +637,8 @@ pub struct App {
     actions_scanned_at: f64,
     /// Whether the skipped-action-files warning has already been shown.
     actions_warned: bool,
+    /// The `gio` binary that lists GVfs locations; tests point it at a stub script.
+    gio_bin: String,
     /// Set once quitting has been confirmed, so the close request goes through.
     allow_close: bool,
 }
@@ -697,6 +735,7 @@ impl App {
             after_save: None,
             actions: Vec::new(),
             actions_dir: actions::dir(),
+            gio_bin: "gio".to_owned(),
             actions_scanned_at: f64::MIN,
             actions_warned: false,
             allow_close: false,
@@ -1019,6 +1058,35 @@ impl App {
             PaneId::Tab(i) => self.tabs[i].load_gen,
             PaneId::Split => self.split.as_ref().expect("the split pane exists").load_gen,
         };
+        // A GVfs location goes through `gio`, which does the share's own authentication;
+        // the entries carry their URIs as paths and the pane stays read-only.
+        if gvfs::classify_uri(&path.to_string_lossy()).is_some() {
+            let uri = path.to_string_lossy().into_owned();
+            let gio_bin = self.gio_bin.clone();
+            std::thread::spawn(move || {
+                let result = gvfs::list(&gio_bin, &uri)
+                    .map(|listings| {
+                        let mut entries: Vec<Entry> = listings.iter().map(gvfs::entry_of).collect();
+                        files::sort(&mut entries, sort, ascending);
+                        entries
+                    })
+                    .map_err(std::io::Error::other);
+                let _ = tx.send(Loaded::Dir(Load {
+                    pane,
+                    generation,
+                    path,
+                    uri: Some(uri),
+                    select,
+                    history,
+                    fresh,
+                    result,
+                    mtime: None,
+                    free: None,
+                }));
+                ctx.request_repaint();
+            });
+            return;
+        }
         std::thread::spawn(move || {
             let result = files::list(&path).map(|mut entries| {
                 files::sort(&mut entries, sort, ascending);
@@ -1029,6 +1097,7 @@ impl App {
                 pane,
                 generation,
                 path,
+                uri: None,
                 select,
                 history,
                 fresh,
@@ -1086,8 +1155,11 @@ impl App {
                 self.active_pane = was_pane;
                 return;
             }
+            // A GVfs read failed: gio's own words are the whole message, URI and all.
+            Err(e) if load.uri.is_some() => return self.error(e.to_string()),
             Err(e) => return self.error(format!("{}: {e}", load.path.display())),
         };
+        target.uri = load.uri;
         target.dir_mtime = load.mtime;
         target.free = load.free;
         target.sig = Some(fold(entries.iter().map(|e| e.name.as_str())));
@@ -1148,11 +1220,19 @@ impl App {
     }
 
     fn folder_title(&self) {
-        let name = self
-            .cwd
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "/".into());
+        let name = match &self.uri {
+            // The last segment of the URI; "smb://server/share" is titled "share".
+            Some(uri) => uri
+                .rsplit('/')
+                .find(|s| !s.is_empty())
+                .unwrap_or(uri.as_str())
+                .to_owned(),
+            None => self
+                .cwd
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "/".into()),
+        };
         self.ctx
             .send_viewport_cmd(egui::ViewportCommand::Title(format!("{name} — Ferry")));
     }
@@ -1370,6 +1450,11 @@ impl App {
     /// Reads the folder column `k` shows, on its own thread like every folder read.
     fn load_column(&mut self, k: usize, path: &Path) {
         if self.columns_cache.get(&k).is_some_and(|(p, _)| p == path) {
+            return;
+        }
+        // Columns over a network share stay empty: every column would be its own `gio`
+        // round trip, and the cursor moves faster than that.
+        if gvfs::is_uri(path) {
             return;
         }
         // Aimed at the pane that asked, like every folder read, so a tab or split switched
@@ -1947,6 +2032,11 @@ impl App {
     /// Archives offer to extract, text opens in the built-in editor, everything else in its
     /// default app.
     fn open_file(&mut self, path: PathBuf) {
+        // A GVfs entry has no local bytes: the editor and the extractor would both read a
+        // path that is not on disk. The default app takes the URI itself.
+        if gvfs::is_uri(&path) {
+            return self.open_external(path);
+        }
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -2766,6 +2856,10 @@ impl App {
     }
 
     fn apply(&mut self, action: Action) {
+        // A GVfs location is read-only until Ferry can write through GVfs too.
+        if self.uri.is_some() && disk_action(&action) {
+            return self.error(tr("Read-only network view"));
+        }
         match action {
             Action::ToggleSplit => {
                 if self.split.is_some() {
@@ -2840,8 +2934,13 @@ impl App {
                 }
             }
             Action::Up => {
-                if let Some(parent) = self.cwd.parent().map(PathBuf::from) {
-                    let from = self.cwd.clone();
+                let from = self.cwd.clone();
+                if let Some(uri) = self.uri.clone() {
+                    // Up from a share root has nowhere to go, like Up from "/".
+                    if let Some(parent) = gvfs::uri_parent(&uri) {
+                        self.go(PathBuf::from(parent), Some(from), true);
+                    }
+                } else if let Some(parent) = from.parent().map(PathBuf::from) {
                     self.go(parent, Some(from), true);
                 }
             }
@@ -2933,6 +3032,10 @@ impl App {
             Action::Paste => {
                 if let Some(clip) = &self.clip {
                     let (paths, cut) = (clip.paths.clone(), clip.cut);
+                    // Copied out of a network view: URIs the disk paste could only fail on.
+                    if paths.iter().any(|p| gvfs::is_uri(p)) {
+                        return self.error(tr("Read-only network view"));
+                    }
                     self.paste(paths, cut);
                 }
             }
@@ -3820,25 +3923,39 @@ impl App {
                         }
                         if edit.lost_focus() {
                             let entered = ui.input(|i| i.key_pressed(Key::Enter));
-                            let target = PathBuf::from(shellexpand_home(text.trim()));
+                            let text = text.trim().to_owned();
                             self.path_edit = None;
                             // The loader reports a missing folder, and opens a file's folder with it selected.
                             if entered {
+                                // A typed GVfs location travels as itself; a disk path is expanded.
+                                let target = if gvfs::classify_uri(&text).is_some() {
+                                    PathBuf::from(&text)
+                                } else {
+                                    PathBuf::from(shellexpand_home(&text))
+                                };
                                 self.pending.push(Action::Go(target));
                             }
                         }
                         return;
                     }
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    for (i, (label, path)) in crumbs(&self.cwd).into_iter().enumerate() {
-                        if i > 0 {
-                            ui.label(RichText::new(" \u{f105} ").color(p.dim));
-                        }
-                        let current = path == self.cwd;
-                        let text =
-                            RichText::new(label).color(if current { p.bright } else { p.fg });
-                        if ui.add(egui::Button::new(text).frame(false)).clicked() && !current {
-                            self.pending.push(Action::Go(path));
+                    if self.uri.is_some() {
+                        // A network location is one unbroken URI; breaking it into crumbs
+                        // would invent folders that do not exist.
+                        ui.label(
+                            RichText::new(self.cwd.to_string_lossy().as_ref()).color(p.bright),
+                        );
+                    } else {
+                        for (i, (label, path)) in crumbs(&self.cwd).into_iter().enumerate() {
+                            if i > 0 {
+                                ui.label(RichText::new(" \u{f105} ").color(p.dim));
+                            }
+                            let current = path == self.cwd;
+                            let text =
+                                RichText::new(label).color(if current { p.bright } else { p.fg });
+                            if ui.add(egui::Button::new(text).frame(false)).clicked() && !current {
+                                self.pending.push(Action::Go(path));
+                            }
                         }
                     }
                     // Clicking the empty part of the bar edits the path, like Dolphin.
@@ -6282,7 +6399,9 @@ impl App {
             // Off the UI thread too: the shown folder may sit on a mount that stops answering.
             // Every pane is watched, not just the active one; each skips while it checks or loads.
             let watch = |pane: &mut Pane| {
-                if !pane.checking && pane.loading.is_none() {
+                // A GVfs pane is not watched: the mtime and getdents fingerprint mean
+                // nothing for a URI, and `gio` would be asked every second.
+                if pane.uri.is_none() && !pane.checking && pane.loading.is_none() {
                     pane.checking = true;
                     let (tx, ctx, path) = (self.load_tx.clone(), ctx.clone(), pane.cwd.clone());
                     std::thread::spawn(move || {
@@ -9112,5 +9231,127 @@ mod keymap_tests {
             "the defaults still answer"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// Browsing GVfs locations through a stubbed `gio`: the listing arrives, the pane turns
+/// read-only, and disk operations refuse the URIs.
+#[cfg(test)]
+mod gvfs_tests {
+    use super::*;
+    use egui::{Pos2, RawInput};
+
+    fn frame(ctx: &egui::Context, app: &mut App) {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 600.0))),
+            events: vec![],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            app.poll(ui.ctx());
+            app.draw(ui);
+        });
+        out.textures_delta.clear();
+    }
+
+    fn settle(ctx: &egui::Context, app: &mut App) {
+        for _ in 0..30 {
+            std::thread::sleep(Duration::from_millis(10));
+            frame(ctx, app);
+        }
+    }
+
+    /// A stub `gio` that answers one fixed listing and refuses everything else, so the test
+    /// never touches a network share.
+    fn stub(root: &Path) -> PathBuf {
+        let script = root.join("gio-stub.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nif [ \"$4\" = \"smb://server/share\" ]; then\n  printf 'documents\\t-\\t(directory)\\nnotes.txt\\t4096\\t(regular)\\n'\nelse\n  echo \"gio: $4: not handled by the stub\" >&2\n  exit 1\nfi\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        script
+    }
+
+    #[test]
+    fn lists_a_share_and_refuses_writes() {
+        let root = std::env::temp_dir().join(format!("ferry-gvfs-app-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let gio = stub(&root);
+
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, root.clone(), None);
+        app.gio_bin = gio.to_string_lossy().into_owned();
+        settle(&ctx, &mut app);
+
+        app.apply(Action::Go(PathBuf::from("smb://server/share")));
+        settle(&ctx, &mut app);
+        assert_eq!(app.uri.as_deref(), Some("smb://server/share"));
+        assert_eq!(app.cwd.to_string_lossy(), "smb://server/share");
+        assert_eq!(app.entries.len(), 2);
+        assert_eq!(
+            app.entries[0].path,
+            PathBuf::from("smb://server/share/documents")
+        );
+        assert!(app.entries[0].is_dir);
+        assert_eq!(app.entries[1].size, 4096);
+
+        // Writes refuse up front, with the read-only message and no dialog.
+        app.apply(Action::AskNewFolder);
+        settle(&ctx, &mut app);
+        assert!(app.dialog.is_none());
+        assert!(
+            app.status
+                .as_ref()
+                .is_some_and(|(msg, bad)| *bad && msg == "Read-only network view"),
+            "{:?}",
+            app.status
+        );
+
+        // Opening a folder inside the share asks gio again; the stub refuses it and the
+        // pane keeps showing the share.
+        app.apply(Action::Go(PathBuf::from("smb://server/share/documents")));
+        settle(&ctx, &mut app);
+        assert_eq!(app.cwd.to_string_lossy(), "smb://server/share");
+        assert!(
+            app.status
+                .as_ref()
+                .is_some_and(|(msg, bad)| *bad && msg.contains("not handled by the stub")),
+            "{:?}",
+            app.status
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_pasted_uri_is_refused_even_on_disk() {
+        let root = std::env::temp_dir().join(format!("ferry-gvfs-paste-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, root.clone(), None);
+        settle(&ctx, &mut app);
+        app.clip = Some(Clip {
+            paths: vec![PathBuf::from("smb://server/share/notes.txt")],
+            cut: false,
+            text: String::new(),
+        });
+        app.apply(Action::Paste);
+        settle(&ctx, &mut app);
+        assert!(
+            app.status
+                .as_ref()
+                .is_some_and(|(msg, bad)| *bad && msg == "Read-only network view"),
+            "{:?}",
+            app.status
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

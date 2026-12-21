@@ -8,6 +8,7 @@ mod devices;
 mod dnd;
 mod editor;
 mod files;
+mod gvfs;
 mod highlight;
 mod i18n;
 mod imager;

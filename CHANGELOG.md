@@ -34,6 +34,11 @@ All notable changes to Ferry are documented here. The format follows
   the default bindings (navigation, file operations, views, zoom, help), unreadable lines are
   skipped with a warning in the status bar, and the `?` overlay always shows the chords as they
   are bound. Ctrl+Q, Ctrl+L, Ctrl+F, Ctrl+Shift+F, the tab and undo chords stay hard-wired.
+- Network shares in the path bar: Ctrl+L (or the path bar) accepts `smb://server/share`,
+  `sftp://`, `ftp://`, `dav://`, `mtp://` and `afc://` URIs and browses them read-only through
+  `gio`, so the share's own password keeps working. Opening files, copying paths and
+  bookmarking work; writing, renaming and deleting refuse with *Read-only network view* until
+  Ferry can write through GVfs too.
 
 ### Changed
 

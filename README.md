@@ -81,6 +81,11 @@ background so a sleeping NAS never freezes the window, and the app starts instan
 - **Never blocks on slow disks**: folder loading and change checks run in the background, so an
   unreachable network mount shows *Loading…* instead of freezing the window.
 - **Type to jump** to a name, filter as you type, and edit the path directly.
+- **Network shares**: type `smb://server/share`, `sftp://host/path`, `ftp://…`, `dav://…`,
+  `mtp://…` or `afc://…` in the path bar (Ctrl+L) to browse them read-only. Ferry never mounts
+  them; `gio` lists them, so the share's own password keeps working like in Nautilus. Copying
+  *into* a share, renaming and deleting there come later — for now those refuse with *Read-only
+  network view*, while opening files, copying paths and bookmarking work.
 - Copy and paste interoperate with the terminal: copied files go to the clipboard as paths, and pasted paths become files.
 
 ### Glassy windows
@@ -177,7 +182,8 @@ o.bind("SUPER + E", "File manager", { launch = "ferry" })
 
 ### Runtime dependencies
 
-Ferry uses tools Omarchy already ships: `gio` (trash), `xdg-open` (opening files),
+Ferry uses tools Omarchy already ships: `gio` (trash, browsing GVfs locations like `smb://`),
+`xdg-open` (opening files),
 `coreutils` (`cp`, `mv`), `bsdtar` (archives), `lsblk`, and `udisksctl` and `gdbus` (mounting, ejecting and
 formatting drives through UDisks; formatting asks for your password through the desktop's
 polkit agent). Formatting offers the filesystems whose `mkfs` is installed (`exfatprogs`,
