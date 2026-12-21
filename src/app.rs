@@ -1,6 +1,6 @@
 // The window: places on the left, the folder in the middle, a path bar on top and a status bar below.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -187,6 +187,13 @@ struct Load {
 
 enum Loaded {
     Dir(Load),
+    /// A columns-view column's folder arrived: the folder's names, sorted folders-first.
+    Column {
+        pane: PaneId,
+        k: usize,
+        path: PathBuf,
+        result: std::io::Result<Vec<String>>,
+    },
     /// The once-a-second look at whether the shown folder changed.
     Check {
         path: PathBuf,
@@ -258,7 +265,8 @@ pub struct Pane {
     show_hidden: bool,
     sort: SortKey,
     ascending: bool,
-    grid: bool,
+    /// How the folder is shown: rows, icons, or Miller columns.
+    mode: ViewMode,
     zoom_list: f32,
     zoom_grid: f32,
     filter: String,
@@ -274,6 +282,9 @@ pub struct Pane {
     load_gen: u64,
     /// The path being read for this pane right now, shown in the status bar.
     loading: Option<PathBuf>,
+    /// Miller columns beyond the first: the folder each deeper column shows and its names,
+    /// sorted folders-first, read in the background. Dropped when the folder itself changes.
+    columns_cache: HashMap<usize, (PathBuf, Vec<String>)>,
     /// A once-a-second look at the folder is already running.
     checking: bool,
 }
@@ -291,7 +302,7 @@ impl Pane {
             show_hidden: false,
             sort: SortKey::Name,
             ascending: true,
-            grid: false,
+            mode: ViewMode::Details,
             zoom_list: 1.0,
             zoom_grid: 1.0,
             filter: String::new(),
@@ -306,6 +317,36 @@ impl Pane {
             load_gen: 0,
             loading: None,
             checking: false,
+            columns_cache: HashMap::new(),
+        }
+    }
+}
+
+/// How a folder is shown: rows, icons, or Miller columns.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+enum ViewMode {
+    #[default]
+    Details,
+    Grid,
+    Columns,
+}
+
+impl ViewMode {
+    /// The name settings keep it under.
+    fn name(&self) -> &'static str {
+        match self {
+            ViewMode::Details => "details",
+            ViewMode::Grid => "grid",
+            ViewMode::Columns => "columns",
+        }
+    }
+
+    fn parse_name(name: &str) -> Option<ViewMode> {
+        match name {
+            "details" => Some(ViewMode::Details),
+            "grid" => Some(ViewMode::Grid),
+            "columns" => Some(ViewMode::Columns),
+            _ => None,
         }
     }
 }
@@ -563,7 +604,17 @@ impl App {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&saved) {
             let zoom = |key: &str, max: f64| v[key].as_f64().map(|z| z.clamp(0.6, max) as f32);
             // The saved view belongs to the first tab; the others start at the defaults.
-            self.tabs[0].grid = v["grid"].as_bool().unwrap_or(self.tabs[0].grid);
+            // A file from before the columns view has only the "grid" bool; "view" wins when both
+            // are there.
+            self.tabs[0].mode = v["view"]
+                .as_str()
+                .and_then(ViewMode::parse_name)
+                .or(Some(if v["grid"].as_bool().unwrap_or(false) {
+                    ViewMode::Grid
+                } else {
+                    ViewMode::Details
+                }))
+                .unwrap_or(self.tabs[0].mode);
             self.tabs[0].show_hidden = v["show_hidden"]
                 .as_bool()
                 .unwrap_or(self.tabs[0].show_hidden);
@@ -595,7 +646,8 @@ impl App {
             SortKey::Modified => "modified",
         };
         let settings = serde_json::json!({
-            "grid": self.grid,
+            "grid": self.mode == ViewMode::Grid,
+            "view": self.mode.name(),
             "show_hidden": self.show_hidden,
             "zoom_list": (self.zoom_list as f64 * 100.0).round() / 100.0,
             "zoom_grid": (self.zoom_grid as f64 * 100.0).round() / 100.0,
@@ -810,6 +862,8 @@ impl App {
             PaneId::Tab(i) => &mut self.tabs[i],
             PaneId::Split => self.split.as_mut().expect("the split pane exists"),
         };
+        // The new folder replaces the old one's chain; the columns view starts over.
+        target.columns_cache.clear();
         let (sort, ascending) = (target.sort, target.ascending);
         // The borrow ends here: the pane is stamped through a fresh lookup.
         match pane {
@@ -1046,6 +1100,15 @@ impl App {
             self.anchor = Some(i);
         }
         self.cursor = Some(i);
+        // In the columns view, selecting a folder in the first column opens its contents
+        // beside it, like Dolphin.
+        if self.mode == ViewMode::Columns
+            && let Some(e) = self.cursor_entry()
+            && e.is_dir
+        {
+            let path = e.path.clone();
+            self.load_column(1, &path);
+        }
     }
 
     /// The selection in view order, or the file under the cursor when nothing is selected.
@@ -1083,6 +1146,225 @@ impl App {
             },
         );
         self.scroll_to_cursor = true;
+    }
+
+    // ----- Miller columns --------------------------------------------------------------------
+
+    /// The visible rows of a columns-view column: 0 is the cwd, deeper ones live in
+    /// `columns_cache`, read in the background. Column 0 returns the pane's own display
+    /// indices (the `view` contract `click` reads); deeper ones index their column's entries.
+    /// The hidden-file rule applies to every column; the filter only to the first, where it is
+    /// typed.
+    fn col_view(&self, k: usize) -> Vec<usize> {
+        if k == 0 {
+            return self.view.clone();
+        }
+        let Some((_, names)) = self.columns_cache.get(&k) else {
+            return Vec::new();
+        };
+        (0..names.len())
+            .filter(|&i| self.show_hidden || !names[i].starts_with('.'))
+            .collect()
+    }
+
+    /// The folder column `k` shows, once its read has landed.
+    fn col_path(&self, k: usize) -> Option<&PathBuf> {
+        match k {
+            0 => Some(&self.cwd),
+            k => self.columns_cache.get(&k).map(|(path, _)| path),
+        }
+    }
+
+    /// The deepest column whose folder has loaded — where Ctrl+L and friends land.
+    fn deepest_col(&self, depth: usize) -> Option<&PathBuf> {
+        (0..depth).rev().find_map(|k| self.col_path(k))
+    }
+
+    /// The folder Ctrl+L starts from: the cwd, or the deepest loaded column in the columns view.
+    fn path_start(&self) -> PathBuf {
+        match self.mode {
+            ViewMode::Columns => {
+                let depth = self.columns_cache.keys().max().copied().unwrap_or(0) + 1;
+                self.deepest_col(depth)
+                    .cloned()
+                    .unwrap_or_else(|| self.cwd.clone())
+            }
+            _ => self.cwd.clone(),
+        }
+    }
+
+    /// Which folder column `path` sits in, for keeping the selection when a folder changes.
+    fn col_of(&self, path: &Path) -> Option<usize> {
+        (0..=self.columns_cache.keys().max().copied().unwrap_or(0))
+            .find(|&k| self.col_path(k).is_some_and(|p| p == path))
+    }
+
+    fn select_col(&mut self, k: usize, i: usize, mods: Modifiers) {
+        match k {
+            0 => self.click(i, mods),
+            _ => self.click_col(k, i, mods),
+        }
+    }
+
+    /// Selects a row of a columns-view column and starts the next one's read. `k` 0 is the cwd,
+    /// whose selection is the pane's own; deeper columns live in `columns_cache`. `i` indexes the
+    /// column's visible rows, as drawn.
+    fn click_col(&mut self, k: usize, i: usize, mods: Modifiers) {
+        if k == 0 {
+            // Column 0's visible rows are the pane's own display slots; `click` starts the
+            // next column's read in the columns view.
+            if i < self.view.len() {
+                self.click(i, mods);
+            }
+            return;
+        }
+        let Some((path, names)) = self.columns_cache.get(&k) else {
+            return;
+        };
+        let Some(&i) = self.col_view(k).get(i) else {
+            return;
+        };
+        let dir = path.join(&names[i]);
+        // Each pane keeps its own selection; clicking a column moves it there and drops the
+        // columns that hung off the old one.
+        self.columns_cache.retain(|c, _| *c <= k);
+        self.selected = HashSet::from([dir.clone()]);
+        self.load_column(k + 1, &dir);
+    }
+
+    /// Reads the folder column `k` shows, on its own thread like every folder read.
+    fn load_column(&mut self, k: usize, path: &Path) {
+        if self.columns_cache.get(&k).is_some_and(|(p, _)| p == path) {
+            return;
+        }
+        // Aimed at the pane that asked, like every folder read, so a tab or split switched
+        // away meanwhile never receives the answer.
+        let pane = if self.active_pane && self.split.is_some() {
+            PaneId::Split
+        } else {
+            PaneId::Tab(self.active_tab)
+        };
+        let (tx, ctx) = (self.load_tx.clone(), self.ctx.clone());
+        let path = path.to_path_buf();
+        std::thread::spawn(move || {
+            // Names only, sorted folders-first like the pane's own view; the rows draw from
+            // these, so the background read never has to hand full entries across threads.
+            let result = files::list(&path).map(|mut entries| {
+                files::sort(&mut entries, SortKey::Name, true);
+                entries
+                    .iter()
+                    .map(|e| e.name.clone())
+                    .collect::<Vec<String>>()
+            });
+            let _ = tx.send(Loaded::Column {
+                pane,
+                k,
+                path,
+                result,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    /// A columns-view read landed: fills the target pane's cache. A closed pane drops it.
+    fn column_loaded(
+        &mut self,
+        id: PaneId,
+        k: usize,
+        path: PathBuf,
+        result: std::io::Result<Vec<String>>,
+    ) {
+        let alive = match id {
+            PaneId::Tab(i) => i < self.tabs.len(),
+            PaneId::Split => self.split.is_some(),
+        };
+        if !alive {
+            return;
+        }
+        // The helpers reach the pane through Deref, so the routing slots point there for the
+        // duration; activity stays where it was.
+        let (was_tab, was_pane) = match id {
+            PaneId::Tab(i) => (
+                std::mem::replace(&mut self.active_tab, i),
+                std::mem::replace(&mut self.active_pane, false),
+            ),
+            PaneId::Split => (0, std::mem::replace(&mut self.active_pane, true)),
+        };
+        if let Ok(entries) = result {
+            self.columns_cache.insert(k, (path, entries));
+        }
+        self.active_tab = was_tab;
+        self.active_pane = was_pane;
+    }
+
+    /// ↓/↑ in the columns view: walks the chain of selected folders, one column at a time.
+    fn step_column(&mut self, delta: isize, mods: Modifiers) {
+        let Some(first) = self.selected.iter().next().cloned() else {
+            return;
+        };
+        let at_col = self.col_of(&first).unwrap_or(0);
+        let deepest = at_col as isize;
+        let k = (at_col as isize + delta).clamp(0, deepest) as usize;
+        // The row that holds the folder walked through, or the column's first row.
+        let Some(name) = first.file_name() else {
+            return;
+        };
+        let name = name.to_string_lossy().into_owned();
+        let at = self
+            .col_view(k)
+            .iter()
+            .position(|&i| self.col_name(k, i) == Some(name.as_str()))
+            .unwrap_or(0);
+        self.select_col(k, at, mods);
+        self.scroll_to_cursor = true;
+    }
+
+    /// The name a columns-view column shows at visible row `i`.
+    fn col_name(&self, k: usize, i: usize) -> Option<&str> {
+        match k {
+            0 => self.view.get(i).map(|&d| self.entries[d].name.as_str()),
+            _ => {
+                let names = &self.columns_cache.get(&k)?.1;
+                self.col_view(k)
+                    .get(i)
+                    .and_then(|&i| names.get(i))
+                    .map(|s| s.as_str())
+            }
+        }
+    }
+
+    /// → in the columns view: enters the selected folder, as pressing it would.
+    fn enter_column(&mut self) {
+        if self.cursor_entry().is_some_and(|e| e.is_dir) {
+            self.pending.push(Action::Open);
+        }
+    }
+
+    /// ← in the columns view: drops the deepest column and keeps the folder it showed selected
+    /// in the one before, as in Dolphin.
+    fn leave_column(&mut self) {
+        let deepest = self.columns_cache.keys().max().copied().unwrap_or(0);
+        // The dropped column's selection is the folder to keep; a file keeps its parent's chain.
+        let path = self
+            .columns_cache
+            .get(&deepest)
+            .and_then(|(path, names)| {
+                self.selected
+                    .iter()
+                    .find(|p| {
+                        p.parent() == Some(path.as_path())
+                            && p.file_name()
+                                .is_some_and(|n| names.contains(&n.to_string_lossy().into_owned()))
+                    })
+                    .cloned()
+            })
+            .or_else(|| self.selected.iter().next().cloned());
+        self.columns_cache.retain(|c, _| *c < deepest);
+        let Some(path) = path else { return };
+        self.selected = HashSet::from([path.clone()]);
+        if let Some(i) = self.index_of(&path) {
+            self.cursor = Some(i);
+        }
     }
 
     /// Typing a name jumps to it, as in Dolphin; a pause of a second starts a new name.
@@ -2824,7 +3106,7 @@ impl App {
                     match key {
                         Key::Q if m.command => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                         Key::L if m.command => {
-                            self.path_edit = Some(self.cwd.to_string_lossy().into_owned())
+                            self.path_edit = Some(self.path_start().to_string_lossy().into_owned())
                         }
                         Key::F if m.command && m.shift => self.pending.push(Action::Search),
                         Key::F | Key::I if m.command => self.focus_filter = true,
@@ -2859,9 +3141,9 @@ impl App {
 
     fn key(&mut self, key: Key, m: Modifiers, now: f64) {
         let cols = self.columns() as isize;
-        let vertical = if self.grid { cols } else { 1 };
+        let vertical = if self.mode == ViewMode::Grid { cols } else { 1 };
         let page = ((self.viewport.1
-            / if self.grid {
+            / if self.mode == ViewMode::Grid {
                 self.tile_size().y
             } else {
                 self.row_height()
@@ -2873,10 +3155,21 @@ impl App {
             Key::ArrowRight if m.alt => Some(Action::Forward),
             Key::ArrowUp if m.alt => Some(Action::Up),
             Key::Home if m.alt => Some(Action::Go(files::home())),
+            // In the columns view the arrows walk along the chain, not down a column.
+            Key::ArrowDown if self.mode == ViewMode::Columns => return self.step_column(1, m),
             Key::ArrowDown => return self.move_cursor(vertical, m),
+            Key::ArrowUp if self.mode == ViewMode::Columns => return self.step_column(-1, m),
             Key::ArrowUp => return self.move_cursor(-vertical, m),
-            Key::ArrowRight if self.grid => return self.move_cursor(1, m),
-            Key::ArrowLeft if self.grid => return self.move_cursor(-1, m),
+            Key::ArrowRight if self.mode == ViewMode::Grid => return self.move_cursor(1, m),
+            Key::ArrowLeft if self.mode == ViewMode::Grid => return self.move_cursor(-1, m),
+            Key::ArrowRight if self.mode == ViewMode::Columns => {
+                self.enter_column();
+                return;
+            }
+            Key::ArrowLeft if self.mode == ViewMode::Columns => {
+                self.leave_column();
+                return;
+            }
             Key::PageDown => return self.move_cursor(page, m),
             Key::PageUp => return self.move_cursor(-page, m),
             Key::Home => return self.move_cursor(isize::MIN / 2, m),
@@ -2925,11 +3218,15 @@ impl App {
                 None
             }
             Key::Num1 if m.command => {
-                self.grid = false;
+                self.mode = ViewMode::Details;
                 None
             }
             Key::Num2 if m.command => {
-                self.grid = true;
+                self.mode = ViewMode::Grid;
+                None
+            }
+            Key::Num3 if m.command => {
+                self.mode = ViewMode::Columns;
                 None
             }
             Key::Escape => {
@@ -2954,7 +3251,7 @@ impl App {
     fn zoom(&self) -> f32 {
         if self.editor.is_some() {
             self.zoom_editor
-        } else if self.grid {
+        } else if self.mode == ViewMode::Grid {
             self.zoom_grid
         } else {
             self.zoom_list
@@ -2965,7 +3262,7 @@ impl App {
     fn zoom_by(&mut self, factor: f32) {
         let (zoom, max) = if self.editor.is_some() {
             (&mut self.zoom_editor, 3.0)
-        } else if self.grid {
+        } else if self.mode == ViewMode::Grid {
             // Icons go to 4x, where they read like Dolphin's largest; details rows stop at 2.5x.
             (&mut self.zoom_grid, 4.0)
         } else {
@@ -3048,11 +3345,35 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 self.appearance_button(ui);
-                if icon_toggle(ui, '\u{f00a}', self.grid, &tr("Icons (Ctrl+2)")).clicked() {
-                    self.grid = true;
+                if icon_toggle(
+                    ui,
+                    '\u{f00a}',
+                    self.mode == ViewMode::Grid,
+                    &tr("Icons (Ctrl+2)"),
+                )
+                .clicked()
+                {
+                    self.mode = ViewMode::Grid;
                 }
-                if icon_toggle(ui, '\u{f03a}', !self.grid, &tr("Details (Ctrl+1)")).clicked() {
-                    self.grid = false;
+                if icon_toggle(
+                    ui,
+                    '\u{f0e8}',
+                    self.mode == ViewMode::Columns,
+                    &tr("Columns (Ctrl+3)"),
+                )
+                .clicked()
+                {
+                    self.mode = ViewMode::Columns;
+                }
+                if icon_toggle(
+                    ui,
+                    '\u{f03a}',
+                    self.mode == ViewMode::Details,
+                    &tr("Details (Ctrl+1)"),
+                )
+                .clicked()
+                {
+                    self.mode = ViewMode::Details;
                 }
                 let eye = if self.show_hidden {
                     '\u{f06e}'
@@ -3635,8 +3956,10 @@ impl App {
             });
             return;
         }
-        if self.grid {
+        if self.mode == ViewMode::Grid {
             self.grid_view(ui, &p)
+        } else if self.mode == ViewMode::Columns {
+            self.columns_view(ui, &p)
         } else {
             self.details_view(ui, &p)
         }
@@ -3879,6 +4202,173 @@ impl App {
             }
         });
         self.viewport = (out.state.clamped_offset().y, out.inner_rect.height());
+    }
+
+    /// The columns view: a horizontal strip of child panels, one per depth level — the cwd,
+    /// then each selected folder's contents, read in the background. The strip scrolls sideways
+    /// when it outgrows the width; each column keeps its own vertical scroll.
+    fn columns_view(&mut self, ui: &mut Ui, p: &Palette) {
+        let width = (220.0 * self.zoom_list).round();
+        let depth = (self.columns_cache.keys().max().copied().unwrap_or(0) + 1).max(1);
+        let total = depth as f32 * width;
+        let available = ui.available_width();
+        let mut area = egui::ScrollArea::horizontal()
+            .id_salt("columns-strip")
+            .max_height(ui.available_height());
+        if total > available {
+            area = area.max_width(available);
+        }
+        area.show(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for k in 0..depth {
+                    ui.allocate_ui(vec2(width, ui.available_height()), |ui| {
+                        self.column_panel(ui, k, p);
+                    });
+                }
+            });
+        });
+    }
+
+    /// One column of the columns view: its folder's entries as compact rows. Rows carry their
+    /// column and visible row so clicks land in the right pane field.
+    fn column_panel(&mut self, ui: &mut Ui, k: usize, p: &Palette) {
+        if self.col_path(k).is_none() {
+            return;
+        }
+        let r = CornerRadius::same(self.theme.radius().min(4));
+        let rect = ui.available_rect_before_wrap();
+        ui.painter()
+            .rect_filled(rect.shrink(1.0), r, self.glass(p.bg));
+        // The accent marks the deepest column whose folder holds the selection.
+        let deepest = self.columns_cache.keys().max().copied().unwrap_or(0);
+        let active = self.selected.iter().any(|sel| {
+            self.col_path(k).is_some_and(|p| sel.starts_with(p))
+                && !(k < deepest && self.col_path(k + 1).is_some_and(|p| sel.starts_with(p)))
+        });
+        ui.painter().rect_stroke(
+            rect.shrink(1.0),
+            r,
+            Stroke::new(1.0, if active { p.accent } else { p.muted }),
+            egui::StrokeKind::Inside,
+        );
+        let mut inner = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect)
+                .layout(egui::Layout::top_down(egui::Align::LEFT)),
+        );
+        egui::ScrollArea::vertical()
+            .id_salt(("column", k))
+            .auto_shrink(false)
+            .show(&mut inner, |ui| {
+                let view = self.col_view(k);
+                if view.is_empty() {
+                    ui.centered_and_justified(|ui| {
+                        ui.label(
+                            RichText::new(if k == 0 {
+                                tr("This folder is empty")
+                            } else {
+                                tr("Loading…")
+                            })
+                            .color(p.dim)
+                            .size(13.0),
+                        )
+                    });
+                    return;
+                }
+                for (row, &i) in view.iter().enumerate() {
+                    self.column_row(ui, k, i, row, p);
+                }
+            });
+    }
+
+    /// One compact row of a columns-view column: glyph, name, chevron for folders. Deeper
+    /// columns know names only, so the glyph comes from the name's shape.
+    fn column_row(&mut self, ui: &mut Ui, k: usize, i: usize, row: usize, p: &Palette) {
+        let Some(name) = self.col_name(k, i) else {
+            return;
+        };
+        let Some(base) = self.col_path(k) else {
+            return;
+        };
+        let path = base.join(name);
+        let is_dir = path.is_dir();
+        let e = Entry {
+            name: name.to_string(),
+            path: path.clone(),
+            is_dir,
+            is_link: false,
+            size: 0,
+            modified: None,
+            mode: 0,
+        };
+        let z = self.zoom_list;
+        let (rect, resp) = ui.allocate_exact_size(
+            vec2(ui.available_width(), self.row_height()),
+            Sense::click_and_drag(),
+        );
+        let selected = self.selected.contains(&path);
+        let r = CornerRadius::same(self.theme.radius().min(4));
+        if selected {
+            ui.painter()
+                .rect_filled(rect, r, p.accent.gamma_multiply(0.28));
+        } else if resp.hovered() {
+            ui.painter().rect_filled(rect, r, p.surface);
+        }
+        let cut = self
+            .clip
+            .as_ref()
+            .is_some_and(|c| c.cut && c.paths.contains(&path));
+        let faded = if cut { 0.45 } else { 1.0 };
+        let text_color = (if selected { p.bright } else { p.fg }).gamma_multiply(faded);
+        ui.painter().text(
+            rect.left_center() + vec2(12.0 * z, 0.0),
+            Align2::LEFT_CENTER,
+            files::glyph(&e),
+            FontId::proportional(14.0 * z),
+            kind_color(&e, p).gamma_multiply(faded),
+        );
+        let name_w = rect.width() - 34.0 * z;
+        let name = text_galley(ui, &e.name, 13.0 * z, text_color, name_w, 1, false);
+        ui.painter().galley(
+            rect.left_center() + vec2(32.0 * z, -name.size().y / 2.0),
+            name,
+            text_color,
+        );
+        if is_dir {
+            ui.painter().text(
+                rect.right_center() - vec2(10.0 * z, 0.0),
+                Align2::RIGHT_CENTER,
+                "\u{f054}",
+                FontId::proportional(9.0 * z),
+                p.dim,
+            );
+        }
+        if resp.clicked() {
+            let mods = resp.ctx.input(|i| i.modifiers);
+            self.select_col(k, row, mods);
+            self.scroll_to_cursor = true;
+        }
+        if resp.double_clicked() && is_dir {
+            self.pending.push(Action::Open);
+        }
+        if resp.secondary_clicked() && !selected {
+            self.select_col(k, row, Modifiers::NONE);
+        }
+        if resp.drag_started() {
+            if !selected {
+                self.select_col(k, row, Modifiers::NONE);
+            }
+            let paths = self.targets();
+            let folders: Vec<PathBuf> = self
+                .entries
+                .iter()
+                .filter(|e| e.is_dir && paths.contains(&e.path))
+                .map(|e| e.path.clone())
+                .collect();
+            egui::DragAndDrop::set_payload(&resp.ctx, Dragged { paths, folders });
+        }
+        resp.context_menu(|ui| self.item_menu(ui));
     }
 
     fn tile(&mut self, ui: &mut Ui, i: usize, p: &Palette) {
@@ -4811,6 +5301,12 @@ impl App {
         while let Ok(loaded) = self.load_rx.try_recv() {
             match loaded {
                 Loaded::Dir(load) => self.loaded(load),
+                Loaded::Column {
+                    pane,
+                    k,
+                    path,
+                    result,
+                } => self.column_loaded(pane, k, path, result),
                 Loaded::Info { path, result } => {
                     if let Some(Dialog::Properties(p)) = &mut self.dialog
                         && p.paths == [path]
@@ -5316,7 +5812,7 @@ impl App {
             Key::Q if m.command => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             Key::L if m.command => {
                 self.pending.push(Action::CloseSearch);
-                self.path_edit = Some(self.cwd.to_string_lossy().into_owned());
+                self.path_edit = Some(self.path_start().to_string_lossy().into_owned());
                 moved = false;
             }
             _ => moved = false,
@@ -5925,7 +6421,7 @@ mod zoom_tests {
         assert_eq!(app.zoom_grid, 1.0);
         app.zoom_by(10.0);
         assert_eq!(app.zoom_list, 2.5);
-        app.grid = true;
+        app.mode = ViewMode::Grid;
         let small = app.tile_size();
         app.zoom_by(10.0);
         assert_eq!(app.zoom_grid, 4.0);
@@ -5933,6 +6429,156 @@ mod zoom_tests {
         app.zoom_by(0.0);
         assert_eq!(app.zoom_grid, 1.0);
         assert_eq!(app.tile_size(), small);
+    }
+}
+
+#[cfg(test)]
+mod columns_tests {
+    use super::*;
+    use egui::{PointerButton, Pos2, RawInput};
+
+    fn frame(ctx: &egui::Context, app: &mut App, events: Vec<Event>) {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 600.0))),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            app.poll(ui.ctx());
+            app.draw(ui);
+        });
+        out.textures_delta.clear();
+    }
+
+    fn pointer(pos: Pos2, pressed: Option<bool>) -> Vec<Event> {
+        let mut events = vec![Event::PointerMoved(pos)];
+        if let Some(pressed) = pressed {
+            events.push(Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            });
+        }
+        events
+    }
+
+    /// Runs frames long enough for background folder loads to land.
+    fn settle(ctx: &egui::Context, app: &mut App) {
+        for _ in 0..30 {
+            std::thread::sleep(Duration::from_millis(10));
+            frame(ctx, app, vec![]);
+        }
+    }
+
+    #[test]
+    fn the_view_mode_names_round_trip() {
+        for mode in [ViewMode::Details, ViewMode::Grid, ViewMode::Columns] {
+            assert_eq!(ViewMode::parse_name(mode.name()), Some(mode));
+        }
+        assert_eq!(ViewMode::parse_name("bogus"), None);
+        assert_eq!(ViewMode::default(), ViewMode::Details);
+    }
+
+    fn tree(dir: &std::path::Path) {
+        std::fs::create_dir_all(dir.join("a/b")).unwrap();
+        std::fs::write(dir.join("a/one"), "1").unwrap();
+        std::fs::write(dir.join("file"), "x").unwrap();
+    }
+
+    #[test]
+    fn selecting_a_folder_loads_the_next_column() {
+        let dir = std::env::temp_dir().join(format!("ferry-cols-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        tree(&dir);
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, dir.clone(), None);
+        settle(&ctx, &mut app);
+        app.mode = ViewMode::Columns;
+        settle(&ctx, &mut app);
+
+        // The first column shows the cwd, filter rules included.
+        let first: Vec<String> = app
+            .col_view(0)
+            .iter()
+            .map(|&i| app.entries[i].name.clone())
+            .collect();
+        assert_eq!(first, vec!["a".to_owned(), "file".to_owned()]);
+
+        // Selecting a folder starts the next column's load; waiting, it shows its contents.
+        let i = app.col_view(0)[0];
+        app.click(i, Modifiers::NONE);
+        assert!(
+            !app.columns_cache.contains_key(&1),
+            "the load runs in the background"
+        );
+        settle(&ctx, &mut app);
+        let second: Vec<String> = app
+            .col_view(1)
+            .iter()
+            .map(|&i| app.columns_cache[&1].1[i].clone())
+            .collect();
+        assert_eq!(second, vec!["b".to_owned(), "one".to_owned()]);
+
+        // The deepest column follows the selected folders.
+        app.click_col(1, 0, Modifiers::NONE);
+        settle(&ctx, &mut app);
+        assert_eq!(
+            app.col_path(2).map(|p| p.as_path()),
+            Some(dir.join("a/b").as_path())
+        );
+        assert!(app.deepest_col(3) == Some(&dir.join("a/b")));
+    }
+
+    #[test]
+    fn a_changed_folder_drops_the_deeper_columns() {
+        let dir = std::env::temp_dir().join(format!("ferry-cols2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        tree(&dir);
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, dir.clone(), None);
+        settle(&ctx, &mut app);
+        app.mode = ViewMode::Columns;
+        settle(&ctx, &mut app);
+        app.click(app.col_view(0)[0], Modifiers::NONE);
+        settle(&ctx, &mut app);
+        assert!(app.columns_cache.contains_key(&1));
+
+        app.refresh();
+        settle(&ctx, &mut app);
+        assert!(app.columns_cache.is_empty());
+        assert_eq!(app.col_path(1), None);
+    }
+
+    #[test]
+    fn the_columns_view_draws_and_a_click_loads_the_next_column() {
+        let dir = std::env::temp_dir().join(format!("ferry-cols3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        tree(&dir);
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, dir.clone(), None);
+        app.mode = ViewMode::Columns;
+        settle(&ctx, &mut app);
+
+        // Rows start below the toolbar and the path bar, so probe down the first column
+        // until a click selects the folder "a"; anything above it is a text field.
+        (60..600)
+            .step_by(2)
+            .map(|y| Pos2::new(340.0, y as f32))
+            .find(|&pos| {
+                frame(&ctx, &mut app, pointer(pos, Some(true)));
+                frame(&ctx, &mut app, pointer(pos, Some(false)));
+                app.selected.contains(&dir.join("a"))
+            })
+            .expect("a row got selected");
+        settle(&ctx, &mut app);
+        assert!(
+            app.selected.contains(&dir.join("a")),
+            "the folder got selected: {:?}",
+            app.selected
+        );
+        settle(&ctx, &mut app);
+        assert!(app.columns_cache.contains_key(&1));
     }
 }
 
@@ -5949,7 +6595,7 @@ mod settings_tests {
 
         let mut app = App::new(&ctx, std::env::temp_dir(), None).with_settings(file.clone());
         assert!(!file.exists(), "nothing written until something changes");
-        app.grid = true;
+        app.mode = ViewMode::Grid;
         app.zoom_grid = 2.5;
         app.show_hidden = true;
         app.sort = SortKey::Modified;
@@ -5957,7 +6603,7 @@ mod settings_tests {
         app.save_settings();
 
         let again = App::new(&ctx, std::env::temp_dir(), None).with_settings(file.clone());
-        assert!(again.grid && again.show_hidden && !again.ascending);
+        assert!(again.mode == ViewMode::Grid && again.show_hidden && !again.ascending);
         assert_eq!(
             (again.zoom_grid, again.zoom_list, again.sort),
             (2.5, 1.0, SortKey::Modified)
@@ -5967,6 +6613,30 @@ mod settings_tests {
         std::fs::write(&file, "{\"zoom_grid\": 99, \"sort\": \"bogus\"").unwrap();
         let broken = App::new(&ctx, std::env::temp_dir(), None).with_settings(file);
         assert_eq!((broken.zoom_grid, broken.sort), (1.0, SortKey::Name));
+    }
+
+    #[test]
+    fn the_view_mode_survives_a_restart() {
+        let dir = std::env::temp_dir().join(format!("ferry-view-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("settings.json");
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, std::env::temp_dir(), None).with_settings(file.clone());
+        app.mode = ViewMode::Columns;
+        app.save_settings();
+        let again = App::new(&ctx, std::env::temp_dir(), None).with_settings(file.clone());
+        assert_eq!(again.mode, ViewMode::Columns);
+        // The bool stays written for an old build coming back.
+        assert!(
+            std::fs::read_to_string(&file)
+                .unwrap()
+                .contains("\"grid\": false")
+        );
+
+        // A settings file from before the columns view keeps working.
+        std::fs::write(&file, "{\"grid\": true}").unwrap();
+        let legacy = App::new(&ctx, std::env::temp_dir(), None).with_settings(file);
+        assert_eq!(legacy.mode, ViewMode::Grid);
     }
 }
 

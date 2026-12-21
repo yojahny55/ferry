@@ -8,6 +8,9 @@ All notable changes to Ferry are documented here. The format follows
 
 ### Added
 
+- A columns (Miller) view: Ctrl+3 or the toolbar toggle shows the folder and its subfolders side
+  by side, each opening as you select it. ↓/↑ walk the chain of folders, → opens, ← closes the
+  deepest one; Ctrl+L starts from the deepest column.
 - "Open With…" in a file's menu: pick which installed app opens it, with the current default
   marked, and an "Always use this app" box to make the pick the system default.
 
