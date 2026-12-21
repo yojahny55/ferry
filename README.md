@@ -63,7 +63,10 @@ background so a sleeping NAS never freezes the window, and the app starts instan
   FAT32, ext4, NTFS) in their menu, all through UDisks like GNOME and KDE. NFS, SMB and SSHFS
   shares from `/etc/fstab` or `/proc/mounts` go under *Network*, and are never touched until
   opened, so a sleeping NAS never stalls the sidebar.
-- **Drag files out** into other apps (a browser, a chat, another file manager) through native Wayland drag-and-drop.
+- **Drag files out** into other apps (a browser, a chat, another file manager), and **drop
+  files, text or links in**: dropped files are copied without overwriting, dropped text asks
+  for a name and saves, dropped links are written down as shortcut files — never fetched. Both
+  ways through native Wayland drag-and-drop.
 - **Compress and extract** zip, 7z, rar, tar.gz/zst/xz, iso and more, with nothing to install:
   opening an archive shows what's inside first, and extracting never scatters files or
   overwrites anything. *Extract To…* picks the destination with the desktop's folder picker, and *Compress…* makes zip, tar.zst, tar.gz, tar.xz or 7z.
@@ -116,7 +119,7 @@ right-click menu, after the built-in entries:
 ## Install
 
 Ferry targets Omarchy and other Arch-based Hyprland desktops. It needs a Wayland session for
-dragging files out; the rest also builds for X11, but that path is untested.
+dragging files in and out; the rest also builds for X11, but that path is untested.
 
 ### Arch / Omarchy
 

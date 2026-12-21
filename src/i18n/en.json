@@ -66,5 +66,9 @@
   "%n action files skipped": {
     "one": "%n action file skipped",
     "other": "%n action files skipped"
+  },
+  "Saved %n links": {
+    "one": "%n link saved",
+    "other": "%n links saved"
   }
 }

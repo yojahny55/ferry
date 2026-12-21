@@ -26,6 +26,10 @@ All notable changes to Ferry are documented here. The format follows
 - "Write to device…" for ISO and IMG files: pick a USB stick or disk, type its name to confirm,
   and Ferry writes the image with `dd`, verifies it by checksum, and refuses the disk that runs
   the system.
+- Drops from other apps: dragging files, text or links onto the file list accepts them — files
+  are copied in without ever overwriting, text opens the new-file dialog filled with it, and
+  links are saved as shortcut files (the address is written down, never fetched). The list is
+  tinted while a drag hovers over it.
 
 ### Changed
 

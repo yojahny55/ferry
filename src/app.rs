@@ -48,6 +48,9 @@ enum Dialog {
     NewFile {
         text: String,
         error: Option<String>,
+        /// What the new file is filled with, when a drop brought the text instead of a name:
+        /// the dialog then asks for the name and writes this into the file.
+        content: Option<String>,
     },
     Delete {
         paths: Vec<PathBuf>,
@@ -554,6 +557,10 @@ pub struct App {
     load_tx: Sender<Loaded>,
     load_rx: Receiver<Loaded>,
     dnd: Option<crate::dnd::Dnd>,
+    /// Drops and hover events other apps sent to the window (Wayland), drained in `poll`.
+    drop_rx: Option<Receiver<crate::dnd::DropEvent>>,
+    /// A drag from another app is over the file list: the list is tinted with the accent.
+    drag_hover: bool,
     /// Set when a drag left for another app: egui never sees that button release.
     release_pointer: bool,
     thumbs: crate::thumbs::Thumbs,
@@ -663,6 +670,8 @@ impl App {
             load_tx,
             load_rx,
             dnd: None,
+            drop_rx: None,
+            drag_hover: false,
             release_pointer: false,
             thumbs: crate::thumbs::Thumbs::new(ctx),
             anim: None,
@@ -795,7 +804,10 @@ impl App {
                 "unavailable"
             }
         ));
+        // The pump thread reports drops back over this receiver; it also wakes the UI when
+        // one arrives, so the tint and the status show without waiting for input.
         self.dnd = dnd;
+        self.drop_rx = self.dnd.as_mut().and_then(|d| d.attach(&self.ctx));
         self
     }
 
@@ -2965,6 +2977,7 @@ impl App {
             Action::AskNewFile => self.open_dialog(Dialog::NewFile {
                 text: tr("untitled.txt"),
                 error: None,
+                content: None,
             }),
             Action::Search => self.open_search(),
             Action::CloseSearch => self.close_search(),
@@ -3254,6 +3267,37 @@ impl App {
             tr("Copying…")
         };
         self.paste_job(label, paths, dir, cut, dest_pane);
+    }
+
+    /// What a drop from another app turned out to be. Files go through the same paste
+    /// machinery as a clipboard paste, so `unique_name`'s never-overwrite applies and undo
+    /// records the copy; text opens the New Text File dialog filled with it; links are saved
+    /// as shortcut files — the address is written down, never fetched.
+    fn accept_drop(&mut self, dropped: crate::dnd::Dropped) {
+        match crate::dnd::classify(&dropped) {
+            crate::dnd::DropKind::Paths => self.paste(dropped.paths, false),
+            crate::dnd::DropKind::Text => {
+                self.open_dialog(Dialog::NewFile {
+                    text: tr("untitled.txt"),
+                    error: None,
+                    content: Some(dropped.text),
+                });
+            }
+            crate::dnd::DropKind::Links => {
+                let dir = self.cwd.clone();
+                let links = dropped.links;
+                self.job(tr("Saving links…"), move || {
+                    let mut n = 0;
+                    for link in &links {
+                        let target = files::unique_name(&dir, &crate::dnd::shortcut_name(link));
+                        std::fs::write(&target, format!("[InternetShortcut]\nURL={link}\n"))
+                            .map_err(|e| e.to_string())?;
+                        n += 1;
+                    }
+                    Ok(trn("Saved %n links", n))
+                });
+            }
+        }
     }
 
     // ----- Input ---------------------------------------------------------------------------
@@ -4139,6 +4183,19 @@ impl App {
         }
         background.context_menu(|ui| self.folder_menu(ui));
 
+        // A drag from another app is over the window: tint the list so the drop looks aimed.
+        // The whole pane is the target — per-row targeting would be a lie, since any row
+        // accepts the drop the same way.
+        if self.drag_hover {
+            let tint =
+                egui::Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 30);
+            ui.painter().rect_filled(
+                background.rect,
+                CornerRadius::same(self.theme.radius().min(4)),
+                tint,
+            );
+        }
+
         if self.view.is_empty() {
             let message = match (&self.status, self.filter.is_empty()) {
                 (_, false) => tr("Nothing here matches. Press Enter to search the subfolders."),
@@ -5018,10 +5075,21 @@ impl App {
                     ui.label(RichText::new(title).size(16.0).color(p.bright));
                     ui.add_space(6.0);
                 }
+                // A drop brought the text: show what would be saved, so the name asked for
+                // below is given to something the user can see.
+                if let Dialog::NewFile {
+                    content: Some(content),
+                    ..
+                } = dialog
+                {
+                    let preview: String = content.lines().take(8).collect::<Vec<_>>().join("\n");
+                    ui.label(RichText::new(preview).color(p.dim).monospace().size(12.0));
+                    ui.add_space(6.0);
+                }
                 match dialog {
                     Dialog::Rename { text, error, .. }
                     | Dialog::NewFolder { text, error }
-                    | Dialog::NewFile { text, error } => {
+                    | Dialog::NewFile { text, error, .. } => {
                         let edit = ui.add(
                             TextEdit::singleline(text)
                                 .desired_width(f32::INFINITY)
@@ -5654,14 +5722,22 @@ impl App {
                     }
                 }
             }
-            Some(Dialog::NewFile { text, .. }) => {
+            Some(Dialog::NewFile { text, content, .. }) => {
                 let result = files::check_name(&self.cwd, &text, None).and_then(|target| {
                     std::fs::OpenOptions::new()
                         .write(true)
                         .create_new(true)
                         .open(&target)
-                        .map(|_| target)
                         .map_err(|e| e.to_string())
+                        .and_then(|mut file| {
+                            if let Some(content) = &content {
+                                std::io::Write::write_all(&mut file, content.as_bytes())
+                                    .map_err(|e| e.to_string())
+                            } else {
+                                Ok(())
+                            }
+                        })
+                        .map(|_| target)
                 });
                 match result {
                     Ok(target) => {
@@ -5673,6 +5749,7 @@ impl App {
                         self.dialog = Some(Dialog::NewFile {
                             text,
                             error: Some(error),
+                            content,
                         })
                     }
                 }
@@ -5888,6 +5965,23 @@ impl App {
                 Ok(message) => (message, false),
                 Err(message) => (message, true),
             });
+        }
+        // Drops from other apps: collected first, because handling them needs &mut self while
+        // the receiver is borrowed from it.
+        let drop_events: Vec<_> = self
+            .drop_rx
+            .iter()
+            .flat_map(|rx| rx.try_recv().ok())
+            .collect();
+        for event in drop_events {
+            match event {
+                crate::dnd::DropEvent::Enter => self.drag_hover = true,
+                crate::dnd::DropEvent::Leave => self.drag_hover = false,
+                crate::dnd::DropEvent::Dropped(dropped) => {
+                    self.drag_hover = false;
+                    self.accept_drop(dropped);
+                }
+            }
         }
         while let Ok(loaded) = self.load_rx.try_recv() {
             match loaded {
@@ -8090,6 +8184,7 @@ mod undo_tests {
         app.dialog = Some(Dialog::NewFile {
             text: "note.txt".into(),
             error: None,
+            content: None,
         });
         app.confirm();
         assert!(dir.join("note.txt").exists());
@@ -8732,6 +8827,133 @@ mod anim_tests {
         }
         assert!(moved, "the animation advanced on its own");
 
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod drop_tests {
+    use super::*;
+    use egui::{Pos2, RawInput, Rect, vec2};
+
+    fn frame(ctx: &egui::Context, app: &mut App, events: Vec<Event>) {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 600.0))),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            app.poll(ui.ctx());
+            app.draw(ui);
+        });
+        // There is no GPU here to hand font textures to.
+        out.textures_delta.clear();
+    }
+
+    fn settle(ctx: &egui::Context, app: &mut App) {
+        for _ in 0..30 {
+            std::thread::sleep(Duration::from_millis(10));
+            frame(ctx, app, vec![]);
+        }
+    }
+
+    /// Hands the app a drop as if another app had sent it over Wayland.
+    fn drop_event(app: &mut App, dropped: crate::dnd::Dropped) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.drop_rx = Some(rx);
+        tx.send(crate::dnd::DropEvent::Dropped(dropped)).unwrap();
+    }
+
+    #[test]
+    fn a_drop_of_paths_copies_them_in_without_overwriting() {
+        let dir = std::env::temp_dir().join(format!("ferry-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a.txt"), "new").unwrap();
+        std::fs::create_dir_all(dir.join("dst")).unwrap();
+        std::fs::write(dir.join("dst/a.txt"), "old").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, dir.join("dst"), None);
+        settle(&ctx, &mut app);
+
+        drop_event(
+            &mut app,
+            crate::dnd::Dropped {
+                paths: vec![dir.join("src/a.txt")],
+                links: vec![],
+                text: String::new(),
+            },
+        );
+        settle(&ctx, &mut app);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("dst/a.txt")).unwrap(),
+            "old",
+            "the drop never overwrites"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("dst/a (1).txt")).unwrap(),
+            "new"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_drop_of_text_asks_for_a_name_then_saves_it() {
+        let dir = std::env::temp_dir().join(format!("ferry-drop-text-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, dir.clone(), None);
+        settle(&ctx, &mut app);
+
+        drop_event(
+            &mut app,
+            crate::dnd::Dropped {
+                paths: vec![],
+                links: vec![],
+                text: "dropped text".into(),
+            },
+        );
+        settle(&ctx, &mut app);
+        assert!(
+            matches!(&app.dialog, Some(Dialog::NewFile { content: Some(c), .. }) if c == "dropped text"),
+            "the dialog opened with the dropped text as its content"
+        );
+
+        if let Some(Dialog::NewFile { text, .. }) = &mut app.dialog {
+            *text = "note.txt".into();
+        }
+        app.confirm();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("note.txt")).unwrap(),
+            "dropped text"
+        );
+        app.close_editor();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_drop_of_links_saves_shortcut_files() {
+        let dir = std::env::temp_dir().join(format!("ferry-drop-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, dir.clone(), None);
+        settle(&ctx, &mut app);
+
+        drop_event(
+            &mut app,
+            crate::dnd::Dropped {
+                paths: vec![],
+                links: vec!["https://example.org/page".into()],
+                text: String::new(),
+            },
+        );
+        settle(&ctx, &mut app);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("page.url")).unwrap(),
+            "[InternetShortcut]\nURL=https://example.org/page\n"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

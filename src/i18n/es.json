@@ -339,5 +339,10 @@
   "This disk runs the system (%1), so Ferry refuses to write to it.": "Este disco ejecuta el sistema (%1), así que Ferry se niega a escribir en él.",
   "the boot disk": "el disco de arranque",
   "Ferry only offers removable drives and mounted ones.": "Ferry solo ofrece unidades extraíbles y montadas.",
-  "The disk's contents don't match the image. Try writing it again.": "El contenido del disco no coincide con la imagen. Intenta escribirla de nuevo."
+  "The disk's contents don't match the image. Try writing it again.": "El contenido del disco no coincide con la imagen. Intenta escribirla de nuevo.",
+  "Saving links…": "Guardando enlaces…",
+  "Saved %n links": {
+    "one": "%n enlace guardado",
+    "other": "%n enlaces guardados"
+  }
 }
