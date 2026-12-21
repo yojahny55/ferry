@@ -537,6 +537,8 @@ struct Done {
     result: Result<String, String>,
     /// A paste's (cut flag, source→destination pairs), so its Op can be recorded on the UI thread.
     pasted: Option<(bool, Vec<(PathBuf, PathBuf)>)>,
+    /// What to record for undo once the job has succeeded; a failed job records nothing.
+    op: Option<Op>,
 }
 
 /// One user operation, recorded so it can be reversed. Paths are the ACTUAL ones on disk.
@@ -1984,6 +1986,7 @@ impl App {
                 pane,
                 result: work().map(|_| String::new()),
                 pasted: None,
+                op: None,
             });
             ctx.request_repaint();
         });
@@ -1992,6 +1995,16 @@ impl App {
     fn job(
         &mut self,
         label: String,
+        work: impl FnOnce() -> Result<String, String> + Send + 'static,
+    ) {
+        self.job_recording(label, None, work);
+    }
+
+    /// A job whose undo entry `op` is recorded only once it has succeeded.
+    fn job_recording(
+        &mut self,
+        label: String,
+        op: Option<Op>,
         work: impl FnOnce() -> Result<String, String> + Send + 'static,
     ) {
         self.busy += 1;
@@ -2008,6 +2021,7 @@ impl App {
                 pane,
                 result: work(),
                 pasted: None,
+                op,
             });
             ctx.request_repaint();
         });
@@ -2044,6 +2058,7 @@ impl App {
                 job: true,
                 pane,
                 pasted: result.as_ref().ok().map(|(_, p)| p.clone()),
+                op: None,
                 result: match result {
                     Ok((message, _)) => Ok(message),
                     Err(e) => Err(e),
@@ -2067,6 +2082,7 @@ impl App {
                             pane: PaneId::Tab(0),
                             result: Err(message),
                             pasted: None,
+                            op: None,
                         });
                         ctx.request_repaint();
                     }
@@ -5958,13 +5974,15 @@ impl App {
                         if !changed.is_empty() {
                             let (from, to): (Vec<_>, Vec<_>) = changed.iter().cloned().unzip();
                             let n = changed.len();
-                            // One undo entry for the whole batch. If the job fails, bulk_apply
-                            // reverts what it did and this Op turns undoable-into-refused,
-                            // which the validity check reports — never a wrong rename.
-                            self.record(Op::Rename { from, to });
-                            self.job(tr("Renaming…"), move || {
-                                files::bulk_apply(changed).map(|_| trn("Renamed %n items", n))
-                            });
+                            // One undo entry for the whole batch, recorded once it worked: a
+                            // failed batch is rolled back by bulk_apply and leaves nothing to undo.
+                            self.job_recording(
+                                tr("Renaming…"),
+                                Some(Op::Rename { from, to }),
+                                move || {
+                                    files::bulk_apply(changed).map(|_| trn("Renamed %n items", n))
+                                },
+                            );
                         }
                     }
                     Err(error) => {
@@ -6208,6 +6226,11 @@ impl App {
                 // The refresh only borrows the target pane: activity stays where it was.
                 self.active_tab = was_tab;
                 self.active_pane = was_pane;
+                if let Some(op) = done.op
+                    && done.result.is_ok()
+                {
+                    self.record(op);
+                }
                 // A finished paste reports what it did; its Op is recorded here, on the UI thread.
                 if let Some((cut, pairs)) = done.pasted
                     && !pairs.is_empty()
@@ -8976,6 +8999,30 @@ mod bulk_tests {
             assert!(dir.join(name).exists(), "{name} re-applied");
         }
 
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_batch_leaves_nothing_to_undo() {
+        let dir = std::env::temp_dir().join(format!("ferry-bulk-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a"), "A").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, dir.clone(), None);
+        settle(&ctx, &mut app);
+        app.apply(Action::AskBulkRename(vec![dir.join("a")]));
+        let Some(Dialog::BulkRename { plan, .. }) = &mut app.dialog else {
+            panic!("the dialog opened");
+        };
+        *plan = Ok(vec![(dir.join("a"), dir.join("b"))]);
+        // "b" appears after the preview: the batch refuses to replace it and rolls back.
+        std::fs::write(dir.join("b"), "B").unwrap();
+        app.confirm();
+        settle(&ctx, &mut app);
+        assert!(app.status.as_ref().is_some_and(|(_, bad)| *bad));
+        assert!(app.undo.is_empty(), "nothing happened, so nothing to undo");
+        assert_eq!(std::fs::read_to_string(dir.join("b")).unwrap(), "B");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -265,33 +265,33 @@ pub fn bulk_plan(
     };
     let mut plan = Vec::with_capacity(targets.len());
     for path in targets {
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let new_name = match (&matcher, caps.as_mut()) {
+        // Bytes, not text: a name that isn't valid UTF-8 keeps every byte the pattern didn't
+        // touch instead of being rewritten with replacement characters.
+        let name = path.file_name().map(|n| n.as_bytes()).unwrap_or_default();
+        let new_name: Vec<u8> = match (&matcher, caps.as_mut()) {
             (Some(m), Some(c)) => {
                 let mut dst = Vec::new();
-                m.replace_with_captures(name.as_bytes(), c, &mut dst, |caps, dst| {
+                m.replace_with_captures(name, c, &mut dst, |caps, dst| {
                     // $1-style numbers and $name-style groups both expand; an unknown name
                     // expands to nothing, as in sed and grep.
                     caps.interpolate(
                         |name| m.capture_index(name),
-                        name.as_bytes(),
+                        name,
                         replacement.as_bytes(),
                         dst,
                     );
                     true
                 })
                 .map_err(|e| e.to_string())?;
-                String::from_utf8_lossy(&dst).into_owned()
+                dst
             }
-            _ => name.replace(pattern, replacement),
+            _ => replace_bytes(name, pattern.as_bytes(), replacement.as_bytes()),
         };
-        if new_name.is_empty() || new_name == "." || new_name == ".." || new_name.contains('/') {
+        if new_name.is_empty() || new_name == b"." || new_name == b".." || new_name.contains(&b'/')
+        {
             return Err(tr("That name can't be used"));
         }
-        let to = path.with_file_name(&new_name);
+        let to = path.with_file_name(std::ffi::OsStr::from_bytes(&new_name));
         plan.push((path.clone(), to));
     }
     // With every new name known, check the spots: a renamed file may take a spot another
@@ -352,14 +352,42 @@ pub fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
 /// A pair waits while another pair still sits on its destination, so chains (a takes b's name
 /// while b moves on) work; a pure cycle (a swap) goes through temp names, since nothing can move
 /// until something moves.
+/// Every `pattern` in `haystack` replaced, left to right; `pattern` is never empty here.
+fn replace_bytes(haystack: &[u8], pattern: &[u8], replacement: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(haystack.len());
+    let mut i = 0;
+    while i < haystack.len() {
+        if haystack[i..].starts_with(pattern) {
+            out.extend_from_slice(replacement);
+            i += pattern.len();
+        } else {
+            out.push(haystack[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
 pub fn bulk_apply(plan: Vec<(PathBuf, PathBuf)>) -> Result<Vec<(PathBuf, PathBuf)>, String> {
     // Every move refuses to land on something: a file that appeared after the preview makes the
     // batch fail and roll back instead of being replaced.
     let rename = |from: &Path, to: &Path| rename_no_replace(from, to);
-    let revert = |steps: &[(PathBuf, PathBuf)]| {
-        // Best effort, in reverse: the failure that started the revert is the one reported.
-        for (old, new) in steps.iter().rev() {
-            let _ = rename(new, old);
+    // In reverse, best effort. The failure that started it is reported first; a file that
+    // couldn't be put back is named with where it is now, so nothing stays lost under a
+    // hidden temp name.
+    let revert = |steps: &[(PathBuf, PathBuf)], error: std::io::Error| -> String {
+        let stuck: Vec<String> = steps
+            .iter()
+            .rev()
+            .filter(|(old, new)| rename(new, old).is_err())
+            .map(|(old, new)| format!("{} → {}", old.display(), new.display()))
+            .collect();
+        if stuck.is_empty() {
+            error.to_string()
+        } else {
+            tr("%1; these couldn't be put back: %2")
+                .replace("%1", &error.to_string())
+                .replace("%2", &stuck.join(", "))
         }
     };
     let mut pending: Vec<(PathBuf, PathBuf)> = plan.into_iter().filter(|(a, b)| a != b).collect();
@@ -374,8 +402,7 @@ pub fn bulk_apply(plan: Vec<(PathBuf, PathBuf)>) -> Result<Vec<(PathBuf, PathBuf
             Some(i) => {
                 let (from, to) = pending.remove(i);
                 if let Err(e) = rename(&from, &to) {
-                    revert(&steps);
-                    return Err(e.to_string());
+                    return Err(revert(&steps, e));
                 }
                 steps.push((from.clone(), to.clone()));
                 done.push((from, to));
@@ -395,16 +422,14 @@ pub fn bulk_apply(plan: Vec<(PathBuf, PathBuf)>) -> Result<Vec<(PathBuf, PathBuf
                     }
                     serial += 1;
                     if let Err(e) = rename(from, &temp) {
-                        revert(&steps);
-                        return Err(e.to_string());
+                        return Err(revert(&steps, e));
                     }
                     steps.push((from.clone(), temp.clone()));
                     temps.push(temp);
                 }
                 for ((from, to), temp) in pending.drain(..).zip(temps) {
                     if let Err(e) = rename(&temp, &to) {
-                        revert(&steps);
-                        return Err(e.to_string());
+                        return Err(revert(&steps, e));
                     }
                     steps.push((temp, to.clone()));
                     done.push((from, to));
@@ -792,6 +817,23 @@ mod tests {
             ]
         );
         assert!(bulk_plan(&[a], "", "1", false).is_err());
+    }
+
+    #[test]
+    fn bulk_plan_keeps_bytes_that_are_not_text() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = temp();
+        // "photo-\xff.jpg": the \xff is no UTF-8, and must survive both kinds of rename.
+        let odd = dir.join(std::ffi::OsStr::from_bytes(b"photo-\xff.jpg"));
+        let want = dir.join(std::ffi::OsStr::from_bytes(b"pic-\xff.jpg"));
+        assert_eq!(
+            bulk_plan(std::slice::from_ref(&odd), "photo", "pic", false).unwrap(),
+            [(odd.clone(), want.clone())]
+        );
+        assert_eq!(
+            bulk_plan(std::slice::from_ref(&odd), "^photo", "pic", true).unwrap(),
+            [(odd, want)]
+        );
     }
 
     #[test]

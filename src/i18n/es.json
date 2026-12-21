@@ -368,5 +368,6 @@
   "unknown action `%1`": "acción desconocida `%1`",
   "`%1` is kept for a built-in shortcut": "`%1` está reservado para un atajo integrado",
   "…and %n more": {"one": "…y %n más", "other": "…y %n más"},
-  "The dropped text is too large to save as a file": "El texto soltado es demasiado grande para guardarlo como archivo"
+  "The dropped text is too large to save as a file": "El texto soltado es demasiado grande para guardarlo como archivo",
+  "%1; these couldn't be put back: %2": "%1; estos no se pudieron devolver: %2"
 }
