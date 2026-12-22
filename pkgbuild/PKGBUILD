@@ -1,11 +1,11 @@
 pkgname=ferry-fm
-pkgver=0.4.0
+pkgver=0.5.0
 pkgrel=1
 pkgdesc='A keyboard-first file manager that follows the Omarchy theme'
 arch=('x86_64' 'aarch64')
 license=('MIT')
 depends=('gcc-libs' 'glibc' 'libglvnd' 'libxkbcommon' 'wayland' 'fontconfig' 'glib2' 'xdg-utils' 'coreutils' 'libarchive')
-optdepends=('xdg-terminal-exec: Open Terminal Here')
+optdepends=('xdg-terminal-exec: Open Terminal Here' 'gvfs: browse network shares by address' 'polkit: write disk images to devices')
 makedepends=('cargo')
 options=('!debug')
 source=()

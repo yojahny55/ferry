@@ -35,7 +35,9 @@ background so a sleeping NAS never freezes the window, and the app starts instan
   see-through like the terminals, with text kept crisp. Secondary text is nudged until it meets
   WCAG AA contrast, since many themes' dark foregrounds are too faint to read.
 - **Appearance menu** (the sliders icon) to set size and transparency yourself instead.
-- **Details and icons views**, with sortable columns and natural ordering (`photo2` before `photo10`).
+- **Details, icons and columns views**, with sorting and natural ordering (`photo2` before
+  `photo10`). Columns (Ctrl+3) open each folder beside the last, resize by dragging, and preview
+  the selected file: pictures, videos, documents, and text you can select and copy.
 - **Tabs and a split view**: Ctrl+T opens a tab, F3 splits the window into two panes that
   browse on their own (F6 or a click switches between them), and a copy or move with no
   destination goes from one pane to the other.
@@ -84,8 +86,8 @@ background so a sleeping NAS never freezes the window, and the app starts instan
   unreachable network mount shows *Loading…* instead of freezing the window.
 - **Type to jump** to a name, filter as you type, and edit the path directly.
 - **Network shares**: type `smb://server/share`, `sftp://host/path`, `ftp://…`, `dav://…`,
-  `mtp://…` or `afc://…` in the path bar (Ctrl+L) to browse them read-only. Ferry never mounts
-  them; `gio` lists them, so the share's own password keeps working like in Nautilus. Copying
+  `mtp://…` or `afc://…` in the path bar (Ctrl+L) to browse them read-only. They go
+  through `gio`, which connects with the password the desktop has saved, like Nautilus. Copying
   *into* a share, renaming and deleting there come later — for now those refuse with *Read-only
   network view*, while opening files, copying paths and bookmarking work.
 - Copy and paste interoperate with the terminal: copied files go to the clipboard as paths, and pasted paths become files.

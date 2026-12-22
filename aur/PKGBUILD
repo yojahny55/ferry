@@ -24,6 +24,8 @@ depends=(
 makedepends=('cargo')
 optdepends=(
   'udisks2: mount, eject and format drives'
+  'gvfs: browse network shares by address (smb://, sftp://…)'
+  'polkit: write disk images to devices'
   'xdg-terminal-exec: Open Terminal Here'
   'hyprland: window rounding follows Hyprland'
   'exfatprogs: format drives as exFAT'

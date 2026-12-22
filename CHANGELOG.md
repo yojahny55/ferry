@@ -6,6 +6,8 @@ All notable changes to Ferry are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-21
+
 ### Added
 
 - A columns (Miller) view: Ctrl+3 or the toolbar toggle shows the folder and its subfolders side
@@ -13,8 +15,9 @@ All notable changes to Ferry are documented here. The format follows
   folder's column, ← back to the column before; Ctrl+L starts from the deepest column. The
   folder each column opens stays highlighted in the one before.
   Selecting a file previews it beside the last column: images, videos and documents as
-  pictures, text and code with highlighting (select to copy), anything else as its icon, size and date. Drag the
-  gap between columns to resize them, or double-click it to fit the longest name.
+  pictures, text and code with highlighting (select to copy), anything else as its icon, size
+  and date. Drag the gap between columns to resize them, or double-click it to fit the longest
+  name.
 - "Open With…" in a file's menu: pick which installed app opens it, with the current default
   marked, and an "Always use this app" box to make the pick the system default.
 - Bulk rename (F2 with several files selected, or "Bulk rename…" in a file's menu): find and
@@ -191,7 +194,8 @@ The first release.
 - Background folder loading, so slow or unreachable network mounts never freeze the window.
 - `FERRY_DEBUG=1` logging for drags, thumbnails and settings.
 
-[Unreleased]: https://github.com/yojahny55/ferry/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/yojahny55/ferry/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/yojahny55/ferry/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/yojahny55/ferry/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/yojahny55/ferry/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/yojahny55/ferry/compare/v0.2.1...v0.3.0
