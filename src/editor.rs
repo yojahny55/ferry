@@ -41,7 +41,7 @@ pub fn read(path: &Path) -> io::Result<(Opened, Option<SystemTime>)> {
 }
 
 /// How much of a file its preview shows.
-const HEAD_BYTES: u64 = 32 * 1024;
+pub const HEAD_BYTES: u64 = 32 * 1024;
 
 /// The start of a text file, for a preview; `None` when it is empty or doesn't look like text.
 pub fn head(path: &Path) -> io::Result<Option<String>> {

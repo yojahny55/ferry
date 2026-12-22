@@ -13,7 +13,7 @@ All notable changes to Ferry are documented here. The format follows
   folder's column, ← back to the column before; Ctrl+L starts from the deepest column. The
   folder each column opens stays highlighted in the one before.
   Selecting a file previews it beside the last column: images, videos and documents as
-  pictures, text and code with highlighting, anything else as its icon, size and date. Drag the
+  pictures, text and code with highlighting (select to copy), anything else as its icon, size and date. Drag the
   gap between columns to resize them, or double-click it to fit the longest name.
 - "Open With…" in a file's menu: pick which installed app opens it, with the current default
   marked, and an "Always use this app" box to make the pick the system default.

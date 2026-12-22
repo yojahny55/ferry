@@ -5037,16 +5037,20 @@ impl App {
         if let Some(modified) = e.modified {
             facts = format!("{facts}  ·  {}", files::format_time(modified));
         }
-        let facts = text_galley(ui, &facts, 12.0 * z, p.dim, inner.width(), 1, true);
-        let caption = 12.0 + name.size().y + 4.0 + facts.size().y;
-        let slot = inner.with_max_y(inner.bottom() - caption);
-
         let is_text = crate::editor::wants(self.thumbs.mime_for(&e.path));
         let text = if is_text {
             self.text_preview(e)
         } else {
             Some(None)
         };
+        // Said out loud, or copying everything shown would pass for copying the whole file.
+        if matches!(text, Some(Some(_))) && e.size > crate::editor::HEAD_BYTES {
+            facts = format!("{facts}  ·  {}", tr("only the start is shown"));
+        }
+        let facts = text_galley(ui, &facts, 12.0 * z, p.dim, inner.width(), 1, true);
+        let caption = 12.0 + name.size().y + 4.0 + facts.size().y;
+        let slot = inner.with_max_y(inner.bottom() - caption);
+
         let bottom = if let Some(Some(job)) = text {
             let mut child = ui.new_child(
                 egui::UiBuilder::new()
@@ -5058,7 +5062,32 @@ impl App {
                 .id_salt(("column-text", &e.path))
                 .auto_shrink(false)
                 .show(&mut child, |ui| {
-                    ui.add(egui::Label::new(job).wrap().selectable(false));
+                    // Read-only, but a field: while it has focus Ctrl+C copies the selected
+                    // text instead of the file, as in the editor.
+                    let mut text: &str = &job.text;
+                    let output = TextEdit::multiline(&mut text)
+                        .id_salt(("column-text-field", &e.path))
+                        .frame(egui::Frame::NONE)
+                        .margin(Margin::ZERO)
+                        .desired_width(f32::INFINITY)
+                        .min_size(ui.available_size())
+                        .layouter(&mut |ui: &Ui, _: &dyn egui::TextBuffer, wrap: f32| {
+                            let mut job = (*job).clone();
+                            job.wrap.max_width = wrap;
+                            ui.ctx().fonts_mut(|f| f.layout_job(job))
+                        })
+                        .show(ui);
+                    let selected = output
+                        .cursor_range
+                        .map(|range| range.slice_str(&job.text).to_owned())
+                        .unwrap_or_default();
+                    output.response.context_menu(|ui| {
+                        let copy = egui::Button::new(tr("Copy")).shortcut_text("Ctrl+C");
+                        if ui.add_enabled(!selected.is_empty(), copy).clicked() {
+                            ui.ctx().copy_text(selected.clone());
+                            ui.close();
+                        }
+                    });
                 });
             slot.bottom()
         } else {
@@ -8277,6 +8306,37 @@ mod columns_tests {
         app.click(0, Modifiers::NONE);
         settle(&ctx, &mut app);
         assert_eq!(preview(&app).unwrap().unwrap().text, "{\"key\": 1}\n");
+
+        // Dragging across the text selects it, and Ctrl+C then copies it, not the file.
+        let copied = |app: &mut App, events: Vec<Event>| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                app.poll(ui.ctx());
+                app.draw(ui);
+            });
+            out.textures_delta.clear();
+            out.platform_output.commands.iter().find_map(|c| match c {
+                egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            })
+        };
+        frame(&ctx, &mut app, pointer(Pos2::new(700.0, 300.0), Some(true)));
+        frame(&ctx, &mut app, pointer(Pos2::new(600.0, 200.0), None));
+        frame(&ctx, &mut app, pointer(Pos2::new(480.0, 50.0), None));
+        frame(&ctx, &mut app, pointer(Pos2::new(480.0, 50.0), Some(false)));
+        assert_eq!(
+            copied(&mut app, vec![Event::Copy]).as_deref(),
+            Some("{\"key\": 1}\n")
+        );
+        assert!(app.clip.is_none());
+        // Back on the file, Ctrl+C copies the file again.
+        find(&ctx, &mut app, 280.0, &dir.join("a.json"));
+        copied(&mut app, vec![Event::Copy]);
+        assert!(app.clip.is_some());
         app.click(1, Modifiers::NONE);
         settle(&ctx, &mut app);
         assert!(preview(&app).unwrap().is_none());
