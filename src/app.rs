@@ -5157,16 +5157,13 @@ impl App {
             .auto_shrink(false)
             .show(&mut inner, |ui| {
                 let view = self.col_view(k);
+                // A column appears only once its folder has been read, so no rows means empty.
                 if view.is_empty() {
                     ui.centered_and_justified(|ui| {
                         ui.label(
-                            RichText::new(if k == 0 {
-                                tr("This folder is empty")
-                            } else {
-                                tr("Loading…")
-                            })
-                            .color(p.dim)
-                            .size(13.0),
+                            RichText::new(tr("This folder is empty"))
+                                .color(p.dim)
+                                .size(13.0),
                         )
                     });
                     return;
