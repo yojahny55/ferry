@@ -56,6 +56,10 @@ All notable changes to Ferry are documented here. The format follows
   names as well as its mtime, so mounts that do not bump mtime are caught too. Set
   `"monitor": false` in `~/.config/ferry/settings.json` to turn it off.
 
+### Fixed
+
+- Toolbar icons sit in the middle of their buttons, and the Appearance button matches the rest.
+
 ## [0.4.0] - 2026-11-24
 
 ### Fixed

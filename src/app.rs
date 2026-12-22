@@ -995,9 +995,10 @@ impl App {
         let config = egui::containers::menu::MenuConfig::new()
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
         let (button, _) =
-            egui::containers::menu::MenuButton::new(RichText::new("\u{f1de}").size(15.0))
+            egui::containers::menu::MenuButton::from_button(icon_base().frame_when_inactive(false))
                 .config(config)
                 .ui(ui, |ui| self.appearance(ui));
+        paint_icon(ui, &button, '\u{f1de}', false, &tr("Appearance"));
         button.on_hover_text(tr("Appearance"));
     }
 
@@ -7756,23 +7757,36 @@ fn paint_place(ui: &Ui, rect: Rect, current: bool, hovered: bool, radius: u8, p:
 }
 
 fn icon_button(ui: &mut Ui, icon: char, enabled: bool, tip: &str) -> egui::Response {
-    ui.add_enabled(
-        enabled,
-        egui::Button::new(RichText::new(icon.to_string()).size(15.0))
-            .frame(false)
-            .min_size(vec2(30.0, 28.0)),
-    )
-    .on_hover_text(tip)
+    let resp = ui.add_enabled(enabled, icon_base().frame(false));
+    paint_icon(ui, &resp, icon, false, tip);
+    resp.on_hover_text(tip)
 }
 
 fn icon_toggle(ui: &mut Ui, icon: char, on: bool, tip: &str) -> egui::Response {
-    ui.add(
-        egui::Button::new(RichText::new(icon.to_string()).size(15.0))
-            .selected(on)
-            .frame_when_inactive(on)
-            .min_size(vec2(30.0, 28.0)),
-    )
-    .on_hover_text(tip)
+    let resp = ui.add(icon_base().selected(on).frame_when_inactive(on));
+    paint_icon(ui, &resp, icon, on, tip);
+    resp.on_hover_text(tip)
+}
+
+/// A toolbar button without its icon, which `paint_icon` adds.
+fn icon_base() -> egui::Button<'static> {
+    egui::Button::new("").min_size(vec2(30.0, 28.0))
+}
+
+/// Centers an icon on its button by the shape it draws. Icons in a monospace Nerd Font are
+/// wider than the cell they claim, so centering them as text leaves them off to the right.
+fn paint_icon(ui: &Ui, resp: &egui::Response, icon: char, on: bool, name: &str) {
+    // The button has no text of its own, so screen readers get its name here.
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, resp.enabled(), on, name));
+    let mut color = ui.style().interact_selectable(resp, on).text_color();
+    if !resp.enabled() {
+        color = color.gamma_multiply(ui.visuals().disabled_alpha());
+    }
+    let galley = ui
+        .painter()
+        .layout_no_wrap(icon.to_string(), FontId::proportional(15.0), color);
+    let at = resp.rect.center() - galley.mesh_bounds.center().to_vec2();
+    ui.painter().galley(at, galley, color);
 }
 
 fn help(ui: &mut Ui, keys: &keys::KeyMap, p: &Palette) {
@@ -8619,7 +8633,7 @@ mod appearance_tests {
                 ui.label(format!("scale set: {}", app.ui_scale.is_some()));
             });
         harness.get_by_label("scale set: false");
-        harness.get_by_label("\u{f1de}").click();
+        harness.get_by_label(&tr("Appearance")).click();
         harness.run();
         harness.get_by_label("scale set: false");
         let follow = harness.get_by_label("Follow the desktop\x27s text size");
