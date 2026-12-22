@@ -242,8 +242,28 @@ struct Dragged {
 }
 
 /// What a column's background read brings back per item: name, whether it is a folder, and
-/// when it last changed.
-type ColumnEntry = (String, bool, Option<SystemTime>);
+/// when it last changed and its size.
+type ColumnEntry = (String, bool, Option<SystemTime>, u64);
+
+/// A columns-view column's width before zoom, until it is dragged wider or narrower.
+const COLUMN_WIDTH: f32 = 220.0;
+/// The space between two columns, which is also what is dragged to resize the left one.
+const COLUMN_GAP: f32 = 6.0;
+
+/// What a text preview was made from; any difference means making it again.
+#[derive(Clone, PartialEq)]
+struct PreviewKey {
+    path: PathBuf,
+    modified: Option<SystemTime>,
+    palette: Palette,
+    size: f32,
+}
+
+/// `job` is `None` while the file is being read, and `Some(None)` when it isn't text.
+struct TextPreview {
+    key: PreviewKey,
+    job: Option<Option<Arc<LayoutJob>>>,
+}
 
 /// Which pane a folder read belongs to: a tab by index, or the split's right pane.
 #[derive(Clone, Copy, PartialEq)]
@@ -288,6 +308,11 @@ enum Loaded {
     Anim {
         path: PathBuf,
         anim: Option<(crate::anim::Anim, Vec<egui::ColorImage>)>,
+    },
+    /// The start of a text file, highlighted for its preview; `None` when it isn't text.
+    Preview {
+        key: PreviewKey,
+        job: Option<LayoutJob>,
     },
     /// A columns-view column's folder arrived: the folder's names, sorted folders-first.
     Column {
@@ -403,8 +428,13 @@ pub struct Pane {
     /// Which of those columns' rows are folders, as their reads found them: the rows and
     /// `is_folder` look here rather than asking the disk every frame.
     column_dirs: HashSet<PathBuf>,
-    /// When those columns' files last changed, which their previews are looked up by.
-    column_times: HashMap<PathBuf, SystemTime>,
+    /// When those columns' files last changed and how big they are, for their previews.
+    column_files: HashMap<PathBuf, (Option<SystemTime>, u64)>,
+    /// The start of the selected file, when it is text, for the preview beside the columns.
+    text_preview: Option<TextPreview>,
+    /// How many columns and which preview the strip last showed; it scrolls to its end when
+    /// either changes.
+    strip_end: (usize, Option<PathBuf>),
     /// The folder a once-a-second look is already running on. A path, not a flag: the answer
     /// clears it even when the pane has moved to another folder in the meantime.
     checking: Option<PathBuf>,
@@ -448,7 +478,9 @@ impl Pane {
             checking: None,
             columns_cache: HashMap::new(),
             column_dirs: HashSet::new(),
-            column_times: HashMap::new(),
+            column_files: HashMap::new(),
+            text_preview: None,
+            strip_end: (0, None),
             sig: None,
             monitor_at: 0.0,
         }
@@ -622,6 +654,8 @@ pub struct App {
     drop_rx: Option<Receiver<crate::dnd::DropEvent>>,
     /// A drag from another app is over the file list: the list is tinted with the accent.
     drag_hover: bool,
+    /// The columns view's widths by depth, before zoom; those never resized are missing.
+    column_widths: Vec<f32>,
     /// The folder that would take Ferry's own drag if it were released now, found anew while
     /// each frame is drawn.
     drop_to: Option<PathBuf>,
@@ -740,6 +774,7 @@ impl App {
             dnd: None,
             drop_rx: None,
             drag_hover: false,
+            column_widths: Vec::new(),
             drop_to: None,
             release_pointer: false,
             thumbs: crate::thumbs::Thumbs::new(ctx),
@@ -800,6 +835,12 @@ impl App {
             self.ui_scale = v["ui_scale"].as_f64().map(|z| z.clamp(0.75, 3.0) as f32);
             self.opacity = v["opacity"].as_f64().map(|o| o.clamp(0.3, 1.0) as f32);
             self.monitor = v["monitor"].as_bool().unwrap_or(self.monitor);
+            self.column_widths = v["column_widths"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|w| clamp_column(w.as_f64().map_or(COLUMN_WIDTH, |w| w as f32)))
+                .collect();
             self.tabs[0].ascending = v["ascending"].as_bool().unwrap_or(self.tabs[0].ascending);
             self.tabs[0].sort = match v["sort"].as_str() {
                 Some("size") => SortKey::Size,
@@ -852,6 +893,7 @@ impl App {
             "ui_scale": self.ui_scale.map(|z| (z as f64 * 100.0).round() / 100.0),
             "opacity": self.opacity.map(|o| (o as f64 * 100.0).round() / 100.0),
             "monitor": self.monitor,
+            "column_widths": self.column_widths.iter().map(|w| w.round()).collect::<Vec<_>>(),
             "sort": sort,
             "ascending": self.ascending,
         });
@@ -1068,7 +1110,7 @@ impl App {
         if target.cwd != path {
             target.columns_cache.clear();
             target.column_dirs.clear();
-            target.column_times.clear();
+            target.column_files.clear();
         }
         // Kept columns are read again too, or a file moved out of one would still show there.
         let columns: Vec<(usize, PathBuf)> = target
@@ -1540,7 +1582,7 @@ impl App {
                 files::sort(&mut entries, SortKey::Name, true);
                 entries
                     .iter()
-                    .map(|e| (e.name.clone(), e.is_dir, e.modified))
+                    .map(|e| (e.name.clone(), e.is_dir, e.modified, e.size))
                     .collect::<Vec<ColumnEntry>>()
             });
             let _ = tx.send(Loaded::Column {
@@ -1584,12 +1626,12 @@ impl App {
                 self.column_dirs.retain(|d| d.parent() != Some(&path));
                 self.column_dirs
                     .extend(entries.iter().filter(|e| e.1).map(|e| path.join(&e.0)));
-                self.column_times.retain(|f, _| f.parent() != Some(&path));
-                self.column_times.extend(
+                self.column_files.retain(|f, _| f.parent() != Some(&path));
+                self.column_files.extend(
                     entries
                         .iter()
                         .filter(|e| !e.1)
-                        .filter_map(|e| Some((path.join(&e.0), e.2?))),
+                        .map(|e| (path.join(&e.0), (e.2, e.3))),
                 );
                 let names: Vec<String> = entries.into_iter().map(|e| e.0).collect();
                 // What left the folder can't stay selected.
@@ -4485,6 +4527,11 @@ impl App {
                             .iter()
                             .filter(|e| !e.is_dir && self.selected.contains(&e.path))
                             .map(|e| e.size)
+                            .chain(
+                                self.selected
+                                    .iter()
+                                    .filter_map(|p| self.column_files.get(p).map(|f| f.1)),
+                            )
                             .sum();
                         text = format!(
                             "{} ({})",
@@ -4842,61 +4889,137 @@ impl App {
     /// then each selected folder's contents, read in the background. The strip scrolls sideways
     /// when it outgrows the width; each column keeps its own vertical scroll.
     fn columns_view(&mut self, ui: &mut Ui, p: &Palette) {
-        let width = (220.0 * self.zoom_list).round();
         let depth = (self.columns_cache.keys().max().copied().unwrap_or(0) + 1).max(1);
         let available = ui.available_width();
-        let file = self
-            .column_file()
-            .filter(|(path, _)| self.thumbs.supports(path));
-        // The preview takes the space the columns leave, within reason.
-        let columns = depth as f32 * (width + 2.0);
-        let preview = (available - columns).clamp(width * 1.5, width * 3.0);
+        let file = self.column_file();
+        let columns: f32 = (0..depth).map(|k| self.column_width(k) + COLUMN_GAP).sum();
+        // The preview takes the space the columns leave.
+        let preview = (available - columns).max(330.0 * self.zoom_list);
         let total = columns + if file.is_some() { preview } else { 0.0 };
         let mut area = egui::ScrollArea::horizontal()
             .id_salt("columns-strip")
-            // What a selection opens appears at the right end; follow it there.
-            .stick_to_right(true)
             .max_height(ui.available_height());
         if total > available {
             area = area.max_width(available);
         }
         area.show(ui, |ui| {
             ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.spacing_mut().item_spacing.x = 0.0;
                 for k in 0..depth {
+                    let width = self.column_width(k);
                     ui.allocate_ui(vec2(width, ui.available_height()), |ui| {
                         self.column_panel(ui, k, p);
                     });
+                    self.column_handle(ui, k, p);
                 }
-                if let Some((path, modified)) = file {
-                    self.column_preview(ui, &path, modified, preview, p);
+                // What a selection opens appears at the right end; bring it into view.
+                let end = (depth, file.as_ref().map(|e| e.path.clone()));
+                if let Some(e) = &file {
+                    self.column_preview(ui, e, preview, p);
+                }
+                if self.strip_end != end {
+                    self.strip_end = end;
+                    ui.scroll_to_cursor(Some(Align::Max));
                 }
             });
         });
+        // The selected row has had its chance to scroll into view.
+        self.scroll_to_cursor = false;
     }
 
-    /// The one selected file, in whichever column, and when it last changed.
-    fn column_file(&self) -> Option<(PathBuf, Option<SystemTime>)> {
+    fn column_width(&self, k: usize) -> f32 {
+        let width = self.column_widths.get(k).copied().unwrap_or(COLUMN_WIDTH);
+        (width * self.zoom_list).round()
+    }
+
+    fn set_column_width(&mut self, k: usize, width: f32) {
+        if self.column_widths.len() <= k {
+            self.column_widths.resize(k + 1, COLUMN_WIDTH);
+        }
+        self.column_widths[k] = clamp_column(width / self.zoom_list);
+    }
+
+    /// The gap right of column `k`: dragging it resizes the column, and a double click fits
+    /// the column to its longest name.
+    fn column_handle(&mut self, ui: &mut Ui, k: usize, p: &Palette) {
+        let (rect, resp) = ui.allocate_exact_size(
+            vec2(COLUMN_GAP, ui.available_height()),
+            Sense::click_and_drag(),
+        );
+        let resp = resp.on_hover_and_drag_cursor(egui::CursorIcon::ResizeHorizontal);
+        if resp.hovered() || resp.dragged() {
+            ui.painter()
+                .vline(rect.center().x, rect.y_range(), Stroke::new(2.0, p.accent));
+        }
+        if resp.double_clicked() {
+            let z = self.zoom_list;
+            let longest = (0..self.col_view(k).len())
+                .filter_map(|row| self.col_name(k, row))
+                .max_by_key(|name| name.chars().count())
+                .unwrap_or_default();
+            let name = text_galley(ui, longest, 13.0 * z, p.fg, f32::INFINITY, 1, false);
+            // Room for the icon before the name and the chevron after it.
+            self.set_column_width(k, name.size().x + 56.0 * z);
+        } else if resp.dragged() {
+            // From the unrounded width, or slow drags would be rounded away.
+            let width = self.column_widths.get(k).copied().unwrap_or(COLUMN_WIDTH);
+            self.set_column_width(k, width * self.zoom_list + resp.drag_delta().x);
+        }
+    }
+
+    /// The one selected file, in whichever column.
+    fn column_file(&self) -> Option<Entry> {
         let path = self.selected.iter().next()?;
         if self.selected.len() != 1 || self.is_folder(path) || gvfs::is_uri(path) {
             return None;
         }
-        let modified = match self.entries.iter().find(|e| e.path == *path) {
-            Some(e) => e.modified,
-            None => self.column_times.get(path).copied(),
-        };
-        Some((path.clone(), modified))
+        if let Some(e) = self.entries.iter().find(|e| e.path == *path) {
+            return Some(e.clone());
+        }
+        let (modified, size) = *self.column_files.get(path)?;
+        Some(Entry {
+            name: path.file_name()?.to_string_lossy().into_owned(),
+            path: path.clone(),
+            is_dir: false,
+            is_link: false,
+            size,
+            modified,
+            mode: 0,
+        })
     }
 
-    /// The selected file's picture beside the last column, with its name below.
-    fn column_preview(
-        &mut self,
-        ui: &mut Ui,
-        path: &Path,
-        modified: Option<SystemTime>,
-        width: f32,
-        p: &Palette,
-    ) {
+    /// The start of a text file, highlighted, read in the background the first time it is
+    /// asked for. `None` while reading; `Some(None)` when the file isn't text.
+    fn text_preview(&mut self, e: &Entry) -> Option<Option<Arc<LayoutJob>>> {
+        let key = PreviewKey {
+            path: e.path.clone(),
+            modified: e.modified,
+            palette: self.p(),
+            size: (12.0 * self.zoom_list).round(),
+        };
+        if let Some(t) = self.text_preview.as_ref().filter(|t| t.key == key) {
+            return t.job.clone();
+        }
+        self.text_preview = Some(TextPreview {
+            key: key.clone(),
+            job: None,
+        });
+        let (tx, ctx) = (self.load_tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let job = crate::editor::head(&key.path).ok().flatten().map(|text| {
+                let theme = crate::highlight::theme(&key.palette);
+                let font = FontId::monospace(key.size);
+                crate::highlight::layout(&text, &key.path, &theme, &key.palette, &font, &[], None)
+            });
+            let _ = tx.send(Loaded::Preview { key, job });
+            ctx.request_repaint();
+        });
+        None
+    }
+
+    /// The selected file beside the last column: its text, its picture, or failing both its
+    /// icon, with its name, size and date below.
+    fn column_preview(&mut self, ui: &mut Ui, e: &Entry, width: f32, p: &Palette) {
         let (rect, resp) =
             ui.allocate_exact_size(vec2(width, ui.available_height()), Sense::click());
         ui.painter().rect_filled(
@@ -4904,43 +5027,72 @@ impl App {
             CornerRadius::same(self.theme.radius().min(4)),
             self.glass(p.bg),
         );
-        let inner = rect.shrink(16.0);
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let name = text_galley(
-            ui,
-            &name,
-            13.0 * self.zoom_list,
-            p.fg,
-            inner.width(),
-            2,
-            true,
-        );
-        let slot = inner.with_max_y(inner.bottom() - name.size().y - 12.0);
-        let pixels = slot.width().max(slot.height()) * ui.ctx().pixels_per_point();
-        let at = match self.thumbs.get(path, modified, pixels) {
-            Some(texture) => {
-                let size = texture.size_vec2();
-                let scale = (slot.width() / size.x).min(slot.height() / size.y);
-                let at = Rect::from_center_size(slot.center(), size * scale);
-                paint_preview(ui.painter(), texture.id(), at, 1.0);
-                at
-            }
-            None => {
-                ui.painter().text(
-                    slot.center(),
-                    Align2::CENTER_CENTER,
-                    "\u{f03e}",
-                    FontId::proportional(48.0),
-                    p.dim,
-                );
-                slot
-            }
-        };
-        ui.painter()
-            .galley(egui::pos2(inner.center().x, at.bottom() + 12.0), name, p.fg);
         if resp.double_clicked() {
             self.pending.push(Action::Open);
         }
+        let z = self.zoom_list;
+        let inner = rect.shrink(16.0);
+        let name = text_galley(ui, &e.name, 13.0 * z, p.fg, inner.width(), 2, true);
+        let mut facts = files::human_size(e.size);
+        if let Some(modified) = e.modified {
+            facts = format!("{facts}  ·  {}", files::format_time(modified));
+        }
+        let facts = text_galley(ui, &facts, 12.0 * z, p.dim, inner.width(), 1, true);
+        let caption = 12.0 + name.size().y + 4.0 + facts.size().y;
+        let slot = inner.with_max_y(inner.bottom() - caption);
+
+        let is_text = crate::editor::wants(self.thumbs.mime_for(&e.path));
+        let text = if is_text {
+            self.text_preview(e)
+        } else {
+            Some(None)
+        };
+        let bottom = if let Some(Some(job)) = text {
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(slot)
+                    .layout(egui::Layout::top_down(egui::Align::LEFT)),
+            );
+            // Salted with the path, so the next file starts at its top.
+            egui::ScrollArea::vertical()
+                .id_salt(("column-text", &e.path))
+                .auto_shrink(false)
+                .show(&mut child, |ui| {
+                    ui.add(egui::Label::new(job).wrap().selectable(false));
+                });
+            slot.bottom()
+        } else {
+            let ppp = ui.ctx().pixels_per_point();
+            let pixels = slot.width().max(slot.height()) * ppp;
+            let texture = if is_text {
+                None
+            } else {
+                self.thumbs.get(&e.path, e.modified, pixels)
+            };
+            if let Some(texture) = texture {
+                let size = texture.size_vec2();
+                // Thumbnails stop at 1024 pixels; stretched much further they only blur.
+                let scale = (slot.width() / size.x)
+                    .min(slot.height() / size.y)
+                    .min(1.5 / ppp);
+                let at = Rect::from_center_size(slot.center(), size * scale);
+                paint_preview(ui.painter(), texture.id(), at, 1.0);
+                at.bottom()
+            } else {
+                let at = ui.painter().text(
+                    slot.center(),
+                    Align2::CENTER_CENTER,
+                    files::glyph(e),
+                    FontId::proportional(64.0 * z),
+                    kind_color(e, p),
+                );
+                at.bottom()
+            }
+        };
+        let top = egui::pos2(inner.center().x, bottom + 12.0);
+        let below = top + vec2(0.0, name.size().y + 4.0);
+        ui.painter().galley(top, name, p.fg);
+        ui.painter().galley(below, facts, p.dim);
     }
 
     /// One column of the columns view: its folder's entries as compact rows. Rows carry their
@@ -5074,10 +5226,12 @@ impl App {
             );
             self.offer_drop(ui, rect, &path, p);
         }
+        if selected && self.scroll_to_cursor {
+            ui.scroll_to_rect(rect, None);
+        }
         if resp.clicked() {
             let mods = resp.ctx.input(|i| i.modifiers);
             self.select_col(k, row, mods);
-            self.scroll_to_cursor = true;
         }
         if resp.double_clicked() {
             self.pending.push(Action::Open);
@@ -6545,6 +6699,15 @@ impl App {
                         }
                     }
                 }
+                Loaded::Preview { key, job } => {
+                    // Only panes still waiting for exactly this take it.
+                    let job = job.map(Arc::new);
+                    for pane in self.tabs.iter_mut().chain(self.split.as_mut()) {
+                        if let Some(t) = pane.text_preview.as_mut().filter(|t| t.key == key) {
+                            t.job = Some(job.clone());
+                        }
+                    }
+                }
                 Loaded::Column {
                     pane,
                     k,
@@ -7498,6 +7661,10 @@ pub fn settings_file() -> PathBuf {
         .join("ferry/settings.json")
 }
 
+fn clamp_column(width: f32) -> f32 {
+    width.clamp(100.0, 1200.0)
+}
+
 fn kind_color(e: &Entry, p: &Palette) -> Color32 {
     match files::kind(e) {
         Kind::Folder => p.accent,
@@ -8082,15 +8249,66 @@ mod columns_tests {
         settle(&ctx, &mut app);
         app.click(0, Modifiers::NONE);
         settle(&ctx, &mut app);
-        assert_eq!(app.column_file(), None, "a folder has no preview");
+        assert!(app.column_file().is_none(), "a folder has no preview");
         // The time must be the file's own: the shared thumbnail cache is keyed by it.
         let time = |f: &str| std::fs::metadata(dir.join(f)).unwrap().modified().ok();
+        let shown = |app: &App| app.column_file().map(|e| (e.path, e.modified, e.size));
         app.click_col(1, 1, Modifiers::NONE);
-        assert_eq!(app.column_file(), Some((dir.join("a/one"), time("a/one"))));
+        assert_eq!(shown(&app), Some((dir.join("a/one"), time("a/one"), 1)));
         app.click(1, Modifiers::NONE);
-        assert_eq!(app.column_file(), Some((dir.join("file"), time("file"))));
+        assert_eq!(shown(&app), Some((dir.join("file"), time("file"), 1)));
         app.apply(Action::SelectAll);
-        assert_eq!(app.column_file(), None);
+        assert!(app.column_file().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn text_is_previewed_and_binary_is_not() {
+        let dir = std::env::temp_dir().join(format!("ferry-coltext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.json"), "{\"key\": 1}\n").unwrap();
+        std::fs::write(dir.join("b.unknown"), b"\0\x01").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, dir.clone(), None);
+        app.mode = ViewMode::Columns;
+        settle(&ctx, &mut app);
+        let preview = |app: &App| app.text_preview.as_ref().unwrap().job.clone();
+        app.click(0, Modifiers::NONE);
+        settle(&ctx, &mut app);
+        assert_eq!(preview(&app).unwrap().unwrap().text, "{\"key\": 1}\n");
+        app.click(1, Modifiers::NONE);
+        settle(&ctx, &mut app);
+        assert!(preview(&app).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dragging_the_gap_resizes_a_column_and_it_is_remembered() {
+        let dir = std::env::temp_dir().join(format!("ferry-colsize-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        tree(&dir);
+        let ctx = egui::Context::default();
+        let settings = dir.join("settings.json");
+        let mut app = App::new(&ctx, dir.clone(), None).with_settings(settings.clone());
+        app.mode = ViewMode::Columns;
+        settle(&ctx, &mut app);
+        // Probe across the empty lower part of the view for the gap after the first column.
+        for x in (300..600).step_by(3) {
+            let from = Pos2::new(x as f32, 450.0);
+            frame(&ctx, &mut app, pointer(from, None));
+            frame(&ctx, &mut app, pointer(from, Some(true)));
+            frame(&ctx, &mut app, pointer(from + vec2(40.0, 0.0), None));
+            frame(&ctx, &mut app, pointer(from + vec2(80.0, 0.0), None));
+            frame(&ctx, &mut app, pointer(from + vec2(80.0, 0.0), Some(false)));
+            if !app.column_widths.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(app.column_widths, vec![COLUMN_WIDTH + 80.0]);
+        app.save_settings();
+        let again = App::new(&ctx, dir.clone(), None).with_settings(settings);
+        assert_eq!(again.column_widths, app.column_widths);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

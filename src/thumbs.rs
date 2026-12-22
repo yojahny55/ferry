@@ -356,11 +356,6 @@ impl Thumbs {
         }
     }
 
-    /// Whether something installed can make a preview of this kind of file.
-    pub fn supports(&self, path: &Path) -> bool {
-        self.registry.exec_for(path).is_some()
-    }
-
     pub fn mime_for(&self, path: &Path) -> Option<&str> {
         self.registry.mime_for(path)
     }

@@ -40,6 +40,32 @@ pub fn read(path: &Path) -> io::Result<(Opened, Option<SystemTime>)> {
     Ok((opened, mtime))
 }
 
+/// How much of a file its preview shows.
+const HEAD_BYTES: u64 = 32 * 1024;
+
+/// The start of a text file, for a preview; `None` when it is empty or doesn't look like text.
+pub fn head(path: &Path) -> io::Result<Option<String>> {
+    // Opening a pipe or a device could wait forever.
+    if !fs::metadata(path)?.is_file() {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    io::Read::read_to_end(
+        &mut io::Read::take(fs::File::open(path)?, HEAD_BYTES),
+        &mut bytes,
+    )?;
+    if bytes.is_empty() || bytes.contains(&0) {
+        return Ok(None);
+    }
+    // A character cut in half by the limit is dropped rather than shown as a broken one.
+    if let Err(e) = std::str::from_utf8(&bytes)
+        && e.error_len().is_none()
+    {
+        bytes.truncate(e.valid_up_to());
+    }
+    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+}
+
 #[derive(Debug, PartialEq)]
 pub enum SaveError {
     /// Another program changed the file after it was opened here.
@@ -261,6 +287,23 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn head_reads_the_start_of_text_only() {
+        let dir = std::env::temp_dir().join(format!("ferry-head-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("f");
+        // One byte, then two-byte letters: the limit falls in the middle of one.
+        fs::write(&file, format!("x{}", "é".repeat(HEAD_BYTES as usize))).unwrap();
+        let text = head(&file).unwrap().unwrap();
+        assert_eq!(text.len() as u64, HEAD_BYTES - 1);
+        assert!(text.ends_with('é'));
+        fs::write(&file, b"ab\0c").unwrap();
+        assert!(head(&file).unwrap().is_none());
+        assert!(head(&dir).unwrap().is_none());
+        assert!(head(Path::new("/dev/zero")).unwrap().is_none());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

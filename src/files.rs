@@ -15,6 +15,7 @@ use grep_matcher::{Captures as _, Matcher as _};
 
 use crate::i18n::tr;
 
+#[derive(Clone)]
 pub struct Entry {
     pub name: String,
     pub path: PathBuf,
