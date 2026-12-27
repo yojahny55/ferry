@@ -115,7 +115,7 @@ fn u64_of(v: &Value, key: &str) -> Option<u64> {
     }
 }
 
-fn unescape(path: &str) -> String {
+pub fn unescape(path: &str) -> String {
     path.replace("\\040", " ").replace("\\011", "\t")
 }
 

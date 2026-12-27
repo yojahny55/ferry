@@ -143,53 +143,51 @@ pub fn unique_name(dir: &Path, name: &str) -> PathBuf {
         .unwrap()
 }
 
-/// Copies or moves `sources` into `dir` with coreutils, renaming on a clash instead of overwriting.
-/// Returns the (source, actual destination) pairs it made: the destinations are the truth for
-/// undo, since a clash gets a new name through unique_name.
-pub fn paste(
-    sources: &[PathBuf],
-    dir: &Path,
-    cut: bool,
-) -> Result<Vec<(PathBuf, PathBuf)>, String> {
-    let mut done = Vec::new();
-    for src in sources {
-        let Some(name) = src.file_name() else {
-            continue;
-        };
-        if dir.starts_with(src) {
-            return Err(tr("Can't put %1 inside itself").replace("%1", &name.to_string_lossy()));
-        }
-        if cut && src.parent() == Some(dir) {
-            continue;
-        }
-        let dest = unique_name(dir, &name.to_string_lossy());
-        let (program, flags) = if cut { ("mv", "-T") } else { ("cp", "-aT") };
-        let out = Command::new(program)
-            .args([flags, "--"])
-            .arg(src)
-            .arg(&dest)
+/// Brings a trashed path back to where it was, the inverse of `trash`. `gio` restores by the
+/// item's address in the trash, so that is looked up first; of several files trashed from one
+/// place, the latest comes back.
+pub fn restore(path: &Path) -> Result<(), String> {
+    let gio = |args: &[&str]| {
+        let out = Command::new("gio")
+            .args(args)
             .output()
-            .map_err(|e| format!("{program}: {e}"))?;
-        if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+            .map_err(|e| format!("gio: {e}"))?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
         }
-        done.push((src.clone(), dest));
-    }
-    Ok(done)
+    };
+    let list = gio(&["trash", "--list"])?;
+    let deleted = |uri: &str| {
+        gio(&["info", "-a", "trash::deletion-date", uri])
+            .ok()
+            .and_then(|info| {
+                info.lines().find_map(|l| {
+                    l.trim()
+                        .strip_prefix("trash::deletion-date: ")
+                        .map(String::from)
+                })
+            })
+            .unwrap_or_default()
+    };
+    let uri = trashed_from(&list, path)
+        .into_iter()
+        .max_by_key(|uri| deleted(uri))
+        .ok_or_else(|| {
+            tr("%1 is no longer in the trash").replace("%1", &path.display().to_string())
+        })?;
+    gio(&["trash", "--restore", uri]).map(|_| ())
 }
 
-/// Moves a trashed path back to where it was, the inverse of `trash`.
-pub fn restore(path: &Path) -> Result<(), String> {
-    let out = Command::new("gio")
-        .args(["trash", "restore", "--"])
-        .arg(path)
-        .output()
-        .map_err(|e| format!("gio: {e}"))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
-    }
+/// The trash addresses of what was at `path`, from `gio trash --list`: an address, a tab, and
+/// where it came from.
+fn trashed_from<'a>(list: &'a str, path: &Path) -> Vec<&'a str> {
+    list.lines()
+        .filter_map(|l| l.split_once('\t'))
+        .filter(|(_, from)| Path::new(from) == path)
+        .map(|(uri, _)| uri)
+        .collect()
 }
 
 /// Moves files to the freedesktop trash, where the desktop's other tools can restore them.
@@ -772,23 +770,14 @@ mod tests {
     }
 
     #[test]
-    fn paste_copies_moves_and_refuses_recursion() {
-        let dir = temp();
-        let sub = dir.join("sub");
-        fs::create_dir(&sub).unwrap();
-        fs::write(dir.join("a.txt"), "x").unwrap();
-        let a = dir.join("a.txt");
+    fn finds_what_was_trashed_from_a_path() {
+        let list = "trash:///a.txt\t/home/me/a.txt\ntrash:///a.2.txt\t/home/me/a.txt\n\
+                    trash:///b\t/home/me/a.txt.bak\n";
         assert_eq!(
-            paste(std::slice::from_ref(&a), &dir, false).unwrap(),
-            [(a.clone(), dir.join("a (1).txt"))]
+            trashed_from(list, Path::new("/home/me/a.txt")),
+            ["trash:///a.txt", "trash:///a.2.txt"]
         );
-        assert!(dir.join("a (1).txt").exists());
-        assert_eq!(
-            paste(std::slice::from_ref(&a), &sub, true).unwrap(),
-            [(a, sub.join("a.txt"))]
-        );
-        assert!(sub.join("a.txt").exists() && !dir.join("a.txt").exists());
-        assert!(paste(std::slice::from_ref(&dir), &sub, false).is_err());
+        assert!(trashed_from(list, Path::new("/home/me/c")).is_empty());
     }
 
     #[test]

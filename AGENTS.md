@@ -33,7 +33,8 @@ Rust 1.95+, edition 2024: let-chains (`if let … && …`) are fine and used thr
 | --- | --- |
 | `src/main.rs` | Startup: window options (transparent), fonts, command-line path, `mod` list |
 | `src/app.rs` | The window (~5k lines): `App`, `Action`, `Dialog`, `Loaded`, views, sidebar, keys, menus, dialogs, settings |
-| `src/files.rs` | Everything that touches the disk: listing (`Entry`), sorting, paste, trash, bookmarks, `unique_name` |
+| `src/files.rs` | Listing (`Entry`), sorting, renaming, trash, bookmarks, `unique_name` |
+| `src/transfer.rs` | Copying and moving: progress, pause/cancel, name clashes, turns per drive. Every paste, drop, move and their undo goes through `App::start_transfer` |
 | `src/archive.rs` | Compress/extract/list through `bsdtar` (and gzip/xz/zstd… for single files) |
 | `src/props.rs` | Properties: file facts, folder usage, permissions, checksums |
 | `src/portal.rs` | D-Bus (zbus 5, blocking): folder picker via xdg-desktop-portal; the `FileManager1` service (`ferry --file-manager1`, started by `pkgbuild/ferry-file-manager1.service`) |

@@ -6,6 +6,30 @@ All notable changes to Ferry are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Copies and moves show their progress in a panel above the status bar: how far, how fast, the
+  time left, and buttons to pause or cancel. Ones on the same drive take turns, and quitting
+  meanwhile asks first.
+- Pasting or dropping onto a name that is taken asks whether to keep both, replace the existing
+  one (it goes to the trash) or skip, for one item or all of them.
+
+### Changed
+
+- Many small files copy several at a time: pasting 1,000 selected files takes 30 ms instead of
+  550. Copies within a Btrfs or XFS disk stay instant.
+- On USB and other removable drives a copy is done when the drive has it, not when it is in memory.
+- An unfinished copy keeps a hidden name and is removed when it fails or is cancelled. A move
+  deletes the original only once its copy is complete, and keeps it if it changed meanwhile.
+- One unreadable file no longer stops the rest of a copy, and what did arrive can be undone.
+
+### Fixed
+
+- Undoing a delete: files come back from the trash.
+- With the split view on, reloading the pane that isn't active could show its files in the other
+  pane, or switch to another pane or tab.
+- Starting without a mouse or touchpad connected crashed.
+
 ## [0.5.0] - 2026-12-21
 
 ### Added

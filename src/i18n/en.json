@@ -75,5 +75,16 @@
     "one": "%n line of your keybindings file was ignored",
     "other": "%n lines of your keybindings file were ignored"
   },
-  "…and %n more": {"one": "…and %n more", "other": "…and %n more"}
+  "…and %n more": {
+    "one": "…and %n more",
+    "other": "…and %n more"
+  },
+  "%1 (and %n more problems)": {
+    "one": "%1 (and %n more problem)",
+    "other": "%1 (and %n more problems)"
+  },
+  "Do the same for %n more": {
+    "one": "Do the same for %n more",
+    "other": "Do the same for %n more"
+  }
 }

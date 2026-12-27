@@ -80,7 +80,9 @@ background so a sleeping NAS never freezes the window, and the app starts instan
 - **Custom actions**: drop a JSON file in `~/.config/ferry/actions/` and it joins the
   right-click menu, running any shell command on the selection. See
   [Custom actions](#custom-actions).
-- **Safe file operations**: paste never overwrites (`name (1).ext`), Delete moves to the trash,
+- **Copies you can watch**: a progress panel with speed, time left, pause and cancel. When a name
+  is taken, Ferry asks: keep both, replace (the old one goes to the trash) or skip.
+- **Safe file operations**: nothing is ever overwritten or left half-copied, Delete moves to the trash,
   and only Shift+Delete deletes, after asking.
 - **Never blocks on slow disks**: folder loading and change checks run in the background, so an
   unreachable network mount shows *Loading…* instead of freezing the window.

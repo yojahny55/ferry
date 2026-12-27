@@ -20,6 +20,7 @@ mod props;
 mod search;
 mod theme;
 mod thumbs;
+mod transfer;
 
 use std::path::PathBuf;
 use std::process::Command;

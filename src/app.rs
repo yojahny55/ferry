@@ -1,6 +1,6 @@
 // The window: places on the left, the folder in the middle, a path bar on top and a status bar below.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -21,6 +21,7 @@ use crate::i18n::{self, tr, trn};
 use crate::keys;
 use crate::search;
 use crate::theme::{Palette, Theme};
+use crate::transfer::{self, Choice, Clash, Plan, Stage};
 
 const ROW: f32 = 28.0;
 /// Sidebar rows are a little taller than file rows: fewer, and aimed at more often.
@@ -105,6 +106,36 @@ enum Dialog {
         cursor: usize,
         typed: String,
     },
+    /// Names a paste or drop found taken, asked about one at a time; `choices` holds the answers
+    /// so far. Closing it without an answer cancels the transfer.
+    Clash {
+        question: Question,
+        choices: Vec<Choice>,
+        all: bool,
+    },
+    /// Quitting while files are being copied.
+    StopTransfers,
+}
+
+/// A transfer waiting to hear what to do about names that are taken.
+struct Question {
+    id: u64,
+    clashes: Vec<Clash>,
+    reply: Sender<Vec<Choice>>,
+}
+
+/// A copy or move under way, as the panel above the status bar shows it.
+struct Transfer {
+    id: u64,
+    title: String,
+    progress: Arc<transfer::Progress>,
+    started: Instant,
+    /// Its name-clash question is still open, so it isn't doing anything yet.
+    asking: bool,
+    /// When the speed was last measured, the bytes done then, and the speed.
+    sample: (Instant, u64, f64),
+    /// The operation this takes back (true) or does again (false); None for a new one.
+    reverses: Option<(bool, Op)>,
 }
 
 /// What to do once the editor's save finishes.
@@ -377,6 +408,13 @@ enum Loaded {
         path: PathBuf,
         result: Result<Vec<String>, String>,
     },
+    /// A transfer found names that are taken.
+    Clashes(Question),
+    /// A transfer ended, finished or not.
+    Transferred {
+        id: u64,
+        report: transfer::Report,
+    },
     /// A drive finished mounting; open it.
     Mounted(Result<PathBuf, String>),
     /// The editor's save finished; `text` is what was saved.
@@ -580,8 +618,6 @@ struct Done {
     // The pane the work was aimed at; a finished job refreshes that one.
     pane: PaneId,
     result: Result<String, String>,
-    /// A paste's (cut flag, source→destination pairs), so its Op can be recorded on the UI thread.
-    pasted: Option<(bool, Vec<(PathBuf, PathBuf)>)>,
     /// What to record for undo once the job has succeeded; a failed job records nothing.
     op: Option<Op>,
 }
@@ -591,10 +627,13 @@ enum Op {
     Move {
         from: Vec<PathBuf>,
         to: Vec<PathBuf>,
+        /// Destinations whose old file went to the trash; undo brings it back.
+        replaced: Vec<PathBuf>,
     },
     Copy {
         from: Vec<PathBuf>,
         to: Vec<PathBuf>,
+        replaced: Vec<PathBuf>,
     },
     Rename {
         from: Vec<PathBuf>,
@@ -643,6 +682,13 @@ pub struct App {
     /// The paths of a trash job still running, so its Op is recorded when it finishes.
     trash_pending: Option<Vec<PathBuf>>,
     clip: Option<Clip>,
+    transfers: Vec<Transfer>,
+    transfer_id: u64,
+    /// Where transfers on the same drive wait for each other.
+    line: Arc<transfer::Line>,
+    questions: VecDeque<Question>,
+    /// Quit once the cancelled transfers have cleaned up after themselves.
+    quit_after_transfers: bool,
     busy: usize,
     tx: Sender<Done>,
     rx: Receiver<Done>,
@@ -765,6 +811,11 @@ impl App {
             redo: Vec::new(),
             trash_pending: None,
             clip: None,
+            transfers: Vec::new(),
+            transfer_id: 0,
+            line: Arc::default(),
+            questions: VecDeque::new(),
+            quit_after_transfers: false,
             busy: 0,
             tx,
             rx,
@@ -1194,6 +1245,27 @@ impl App {
         });
     }
 
+    /// The pane, or the active one if its tab or split has been closed since.
+    fn pane_or_active(&self, pane: PaneId) -> PaneId {
+        match pane {
+            PaneId::Tab(i) if i < self.tabs.len() => pane,
+            PaneId::Split if self.split.is_some() => pane,
+            _ if self.active_pane && self.split.is_some() => PaneId::Split,
+            _ => PaneId::Tab(self.active_tab),
+        }
+    }
+
+    /// Makes a pane the active one for a moment, so the helpers that work on the active pane work
+    /// on it. Returns what `active_tab` and `active_pane` were, to be put back afterwards.
+    fn borrow_pane(&mut self, pane: PaneId) -> (usize, bool) {
+        let was = (self.active_tab, self.active_pane);
+        match pane {
+            PaneId::Tab(i) => (self.active_tab, self.active_pane) = (i, false),
+            PaneId::Split => self.active_pane = true,
+        }
+        was
+    }
+
     fn loaded(&mut self, load: Load) {
         // Route by the pane that started the load. A closed pane is dropped; a generation
         // mismatch means a newer load of that same pane superseded this one — both silently.
@@ -1212,10 +1284,7 @@ impl App {
             // through Deref, so stash the routing pane first: a background pane's failed load
             // must recover its own pane, not whichever is active now.
             Err(e) if e.kind() == std::io::ErrorKind::NotADirectory && load.fresh => {
-                let (was_tab, was_pane) = match load.pane {
-                    PaneId::Tab(i) => (std::mem::replace(&mut self.active_tab, i), false),
-                    PaneId::Split => (0, std::mem::replace(&mut self.active_pane, true)),
-                };
+                let (was_tab, was_pane) = self.borrow_pane(load.pane);
                 match load.path.parent() {
                     Some(parent) => {
                         self.go(parent.to_path_buf(), Some(load.path.clone()), load.history);
@@ -1228,10 +1297,7 @@ impl App {
             }
             // The folder went away (unmounted, deleted elsewhere): fall back to its parent.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && !load.history => {
-                let (was_tab, was_pane) = match load.pane {
-                    PaneId::Tab(i) => (std::mem::replace(&mut self.active_tab, i), false),
-                    PaneId::Split => (0, std::mem::replace(&mut self.active_pane, true)),
-                };
+                let (was_tab, was_pane) = self.borrow_pane(load.pane);
                 match load.path.parent() {
                     Some(parent) => self.go(parent.to_path_buf(), None, false),
                     None => self.error(format!("{}: {e}", load.path.display())),
@@ -1253,10 +1319,7 @@ impl App {
         }
         // The helpers below take `&mut App` and reach the active pane through Deref, so they are
         // called on `self` with the routing index stashed in the active slots for their duration.
-        let (was_tab, was_pane) = match load.pane {
-            PaneId::Tab(i) => (std::mem::replace(&mut self.active_tab, i), false),
-            PaneId::Split => (0, std::mem::replace(&mut self.active_pane, true)),
-        };
+        let (was_tab, was_pane) = self.borrow_pane(load.pane);
         if !load.fresh {
             let cursor = self.cursor_entry().map(|e| e.path.clone());
             self.entries = entries;
@@ -1613,13 +1676,7 @@ impl App {
         }
         // The helpers reach the pane through Deref, so the routing slots point there for the
         // duration; activity stays where it was.
-        let (was_tab, was_pane) = match id {
-            PaneId::Tab(i) => (
-                std::mem::replace(&mut self.active_tab, i),
-                std::mem::replace(&mut self.active_pane, false),
-            ),
-            PaneId::Split => (0, std::mem::replace(&mut self.active_pane, true)),
-        };
+        let (was_tab, was_pane) = self.borrow_pane(id);
         let shown = self.columns_cache.get(&k).is_some_and(|(p, _)| *p == path);
         match result {
             // An answer for a folder the pane has since moved off must not bring it back.
@@ -1823,7 +1880,7 @@ impl App {
             // A move's undo moves the items back, so both ends matter: the new spots must still
             // hold them and the old spots must be free. A copy's undo only deletes the copies —
             // the originals were never touched, so they are not checked.
-            Op::Move { from, to } => {
+            Op::Move { from, to, .. } => {
                 let (present, free) = if undo { (to, from) } else { (from, to) };
                 let gone = present.iter().find(|p| !p.exists());
                 let taken = free.iter().find(|p| p.symlink_metadata().is_ok());
@@ -1840,7 +1897,7 @@ impl App {
                     _ => (true, String::new()),
                 }
             }
-            Op::Copy { from, to } => {
+            Op::Copy { from, to, .. } => {
                 if undo {
                     // The copies must still be there to delete them.
                     let gone = to.iter().find(|p| !p.exists());
@@ -1957,53 +2014,26 @@ impl App {
             }
             return self.error(message);
         }
-        // The status message while the reversal runs; the job's own result replaces it.
-        let move_jobs = |from: &[PathBuf], to: &[PathBuf]| {
-            // Each item goes into its partner's folder, as separate moves.
-            to.iter()
-                .zip(from)
-                .map(|(d, s)| {
-                    (
-                        vec![s.clone()],
-                        d.parent().map(PathBuf::from).unwrap_or_default(),
-                    )
-                })
-                .collect::<Vec<_>>()
-        };
+        // Moving back and copying again can take as long as the first time, so they are transfers
+        // too, and the op changes stacks as far as they get.
+        if let Some((from, to, cut)) = match (&op, undo) {
+            (Op::Move { from, to, .. }, true) => Some((to, from, true)),
+            (Op::Move { from, to, .. }, false) => Some((from, to, true)),
+            (Op::Copy { from, to, .. }, false) => Some((from, to, false)),
+            _ => None,
+        } {
+            let pairs = from.iter().cloned().zip(to.iter().cloned()).collect();
+            return self.start_transfer(Plan::Exact(pairs), cut, Some((undo, op)));
+        }
         let work: Box<dyn FnOnce() -> Result<(), String> + Send> = match &op {
-            Op::Move { from, to } => {
-                let jobs = if undo {
-                    move_jobs(to, from)
-                } else {
-                    move_jobs(from, to)
-                };
+            Op::Move { .. } => unreachable!("a move was handed to a transfer above"),
+            Op::Copy { to, replaced, .. } => {
+                // The copies are deleted; the originals were never touched.
+                let (targets, replaced) = (to.clone(), replaced.clone());
                 Box::new(move || {
-                    for (srcs, dir) in &jobs {
-                        files::paste(srcs, dir, true)?;
-                    }
-                    Ok(())
+                    files::delete(&targets)?;
+                    replaced.iter().try_for_each(|p| files::restore(p))
                 })
-            }
-            Op::Copy { from, to } => {
-                if undo {
-                    // The copies are deleted; the originals were never touched.
-                    let targets = to.clone();
-                    Box::new(move || {
-                        for p in &targets {
-                            files::delete(std::slice::from_ref(p))?;
-                        }
-                        Ok(())
-                    })
-                } else {
-                    // Re-copy each original into its original destination folder.
-                    let jobs = move_jobs(from, to);
-                    Box::new(move || {
-                        for (srcs, dir) in &jobs {
-                            files::paste(srcs, dir, false)?;
-                        }
-                        Ok(())
-                    })
-                }
             }
             Op::Rename { from, to } => {
                 let pairs: Vec<(PathBuf, PathBuf)> = if undo {
@@ -2065,7 +2095,7 @@ impl App {
             }
         };
         let paths: Vec<PathBuf> = match &op {
-            Op::Move { from, to } | Op::Copy { from, to } => {
+            Op::Move { from, to, .. } | Op::Copy { from, to, .. } => {
                 from.iter().chain(to.iter()).cloned().collect()
             }
             Op::Rename { from, to } => from.iter().chain(to.iter()).cloned().collect(),
@@ -2087,7 +2117,6 @@ impl App {
                 job: true,
                 pane,
                 result: work().map(|_| String::new()),
-                pasted: None,
                 op: None,
             });
             ctx.request_repaint();
@@ -2122,52 +2151,226 @@ impl App {
                 job: true,
                 pane,
                 result: work(),
-                pasted: None,
                 op,
             });
             ctx.request_repaint();
         });
     }
 
-    /// A paste's own report-back: the pairs it made travel with the result so the Op can be
-    /// recorded on the UI thread.
-    fn paste_job(
-        &mut self,
-        label: String,
-        paths: Vec<PathBuf>,
-        dir: PathBuf,
-        cut: bool,
-        dest_pane: bool,
-    ) {
-        // Every paste, drop and move lands here, whichever pane or route it came from; a
-        // network folder (as source or destination) is read-only until Ferry writes via GVfs.
+    /// Every paste, drop and move lands here, whichever pane or route it came from.
+    fn paste_into(&mut self, paths: Vec<PathBuf>, dir: PathBuf, cut: bool) {
+        // A network folder (as source or destination) is read-only until Ferry writes via GVfs.
         if gvfs::is_uri(&dir) || paths.iter().any(|p| gvfs::is_uri(p)) {
             return self.error(tr("Read-only network view"));
         }
-        self.busy += 1;
-        self.status = Some((label, false));
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
-        // The refresh follows the destination pane, not the one that was active when pasting.
-        let pane = if dest_pane {
-            PaneId::Split
-        } else {
-            PaneId::Tab(self.active_tab)
+        if !paths.is_empty() {
+            self.start_transfer(Plan::Into { paths, dir }, cut, None);
+        }
+    }
+
+    fn start_transfer(&mut self, plan: Plan, cut: bool, reverses: Option<(bool, Op)>) {
+        let (first, n, dir) = match &plan {
+            Plan::Into { paths, dir } => (paths.first(), paths.len(), Some(dir.as_path())),
+            Plan::Exact(pairs) => (
+                pairs.first().map(|(from, _)| from),
+                pairs.len(),
+                pairs.first().and_then(|(_, to)| to.parent()),
+            ),
         };
+        let name = |p: &Path| {
+            p.file_name()
+                .unwrap_or(p.as_os_str())
+                .to_string_lossy()
+                .into_owned()
+        };
+        let what = match first {
+            Some(one) if n == 1 => name(one),
+            _ => trn("%n items", n),
+        };
+        let title = if cut {
+            tr("Moving %1 to %2")
+        } else {
+            tr("Copying %1 to %2")
+        };
+        // The folder first: a file's name may itself contain "%2".
+        let title = title
+            .replace("%2", &dir.map(name).unwrap_or_default())
+            .replace("%1", &what);
+        // An undone move gives back what it had replaced.
+        let restore = match &reverses {
+            Some((true, Op::Move { replaced, .. })) => replaced.clone(),
+            _ => Vec::new(),
+        };
+        self.transfer_id += 1;
+        let id = self.transfer_id;
+        let progress = Arc::new(transfer::Progress::default());
+        self.transfers.push(Transfer {
+            id,
+            title,
+            progress: progress.clone(),
+            started: Instant::now(),
+            asking: false,
+            sample: (Instant::now(), 0, 0.0),
+            reverses,
+        });
+        self.status = None;
+        let (tx, ctx, line) = (self.load_tx.clone(), self.ctx.clone(), self.line.clone());
         std::thread::spawn(move || {
-            let result = files::paste(&paths, &dir, cut)
-                .map(|pairs| (trn("Pasted %n items", pairs.len()), (cut, pairs)));
-            let _ = tx.send(Done {
-                job: true,
-                pane,
-                pasted: result.as_ref().ok().map(|(_, p)| p.clone()),
-                op: None,
-                result: match result {
-                    Ok((message, _)) => Ok(message),
-                    Err(e) => Err(e),
-                },
-            });
+            let ask = |clashes| {
+                let (reply, answer) = channel();
+                let _ = tx.send(Loaded::Clashes(Question { id, clashes, reply }));
+                ctx.request_repaint();
+                // Closing the dialog drops the other end, which gives up.
+                answer.recv().ok()
+            };
+            let mut report = transfer::run(plan, cut, &progress, &line, &ask, files::trash);
+            if report.errors.is_empty() && !progress.cancelled() {
+                for path in &restore {
+                    if let Err(e) = files::restore(path) {
+                        report.errors.push(e);
+                    }
+                }
+            }
+            let _ = tx.send(Loaded::Transferred { id, report });
             ctx.request_repaint();
         });
+    }
+
+    /// A transfer ended: shows its result where it can be seen, and records it for undo.
+    fn transferred(&mut self, id: u64, report: transfer::Report) {
+        let Some(at) = self.transfers.iter().position(|t| t.id == id) else {
+            return;
+        };
+        let t = self.transfers.remove(at);
+        let folders: HashSet<PathBuf> = report
+            .moved
+            .iter()
+            .chain(&report.copied)
+            .flat_map(|(from, to)| [from.parent(), to.parent()])
+            .flatten()
+            .map(PathBuf::from)
+            .collect();
+        let shown: Vec<(PaneId, PathBuf)> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, pane)| (PaneId::Tab(i), pane.cwd.clone()))
+            .chain(
+                self.split
+                    .iter()
+                    .map(|pane| (PaneId::Split, pane.cwd.clone())),
+            )
+            // Below the folder counts too: the columns view shows its subfolders.
+            .filter(|(_, cwd)| folders.iter().any(|f| f.starts_with(cwd)))
+            .collect();
+        for (pane, cwd) in shown {
+            self.load_into(pane, cwd, None, false, false);
+        }
+
+        let n = report.moved.len() + report.copied.len();
+        let new = t.reverses.is_none();
+        if let Some((undo, op)) = t.reverses {
+            self.reversed(undo, op, &report);
+        } else {
+            let of = |pairs: Vec<(PathBuf, PathBuf)>| {
+                let replaced: HashSet<&PathBuf> = report.replaced.iter().collect();
+                let (from, to): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
+                let replaced = to
+                    .iter()
+                    .filter(|p| replaced.contains(p))
+                    .cloned()
+                    .collect();
+                (from, to, replaced)
+            };
+            if !report.moved.is_empty() {
+                let (from, to, replaced) = of(report.moved);
+                self.record(Op::Move { from, to, replaced });
+            }
+            if !report.copied.is_empty() {
+                let (from, to, replaced) = of(report.copied);
+                self.record(Op::Copy { from, to, replaced });
+            }
+        }
+        match report.errors.as_slice() {
+            [] if t.progress.cancelled() => self.status = Some((tr("Cancelled"), false)),
+            [] if new && n > 0 => self.status = Some((trn("Pasted %n items", n), false)),
+            [] => {}
+            [one] => self.error(one.clone()),
+            [first, more @ ..] => {
+                self.error(trn("%1 (and %n more problems)", more.len()).replace("%1", first))
+            }
+        }
+    }
+
+    /// Moves an undone or redone op to the other stack, as far as it really got; what is left
+    /// stays where it was, to try again.
+    fn reversed(&mut self, undo: bool, op: Op, report: &transfer::Report) {
+        let (is_move, from, to, replaced) = match op {
+            Op::Move { from, to, replaced } => (true, from, to, replaced),
+            Op::Copy { from, to, replaced } => (false, from, to, replaced),
+            _ => return,
+        };
+        let made = if is_move {
+            &report.moved
+        } else {
+            &report.copied
+        };
+        let made: HashMap<&PathBuf, &PathBuf> = made.iter().map(|(from, to)| (from, to)).collect();
+        let (mut done, mut left) = ((vec![], vec![]), (vec![], vec![]));
+        for (f, t) in from.into_iter().zip(to) {
+            let (pairs, pair) = match made.get(if undo { &t } else { &f }) {
+                Some(&at) if undo => (&mut done, (at.clone(), t)),
+                Some(&at) => (&mut done, (f, at.clone())),
+                None => (&mut left, (f, t)),
+            };
+            pairs.0.push(pair.0);
+            pairs.1.push(pair.1);
+        }
+        let make = |(from, to): (Vec<PathBuf>, Vec<PathBuf>), replaced| {
+            if is_move {
+                Op::Move { from, to, replaced }
+            } else {
+                Op::Copy { from, to, replaced }
+            }
+        };
+        let (here, there) = if undo {
+            (&mut self.undo, &mut self.redo)
+        } else {
+            (&mut self.redo, &mut self.undo)
+        };
+        if !left.0.is_empty() {
+            here.push(make(left, replaced));
+        }
+        if !done.0.is_empty() {
+            there.push(make(done, Vec::new()));
+        }
+    }
+
+    /// Answers the open name-clash question, for this item or for all that are left.
+    fn answer_clash(&mut self, choice: Choice) {
+        let Some(Dialog::Clash {
+            question,
+            mut choices,
+            all,
+        }) = self.dialog.take()
+        else {
+            return;
+        };
+        let n = question.clashes.len();
+        choices.resize(if all { n } else { choices.len() + 1 }, choice);
+        if choices.len() < n {
+            self.dialog = Some(Dialog::Clash {
+                question,
+                choices,
+                all,
+            });
+            return;
+        }
+        if let Some(t) = self.transfers.iter_mut().find(|t| t.id == question.id) {
+            t.asking = false;
+            t.started = Instant::now();
+        }
+        let _ = question.reply.send(choices);
     }
 
     /// Starts a program without blocking, and reports in the window if it fails.
@@ -2183,7 +2386,6 @@ impl App {
                             job: false,
                             pane: PaneId::Tab(0),
                             result: Err(message),
-                            pasted: None,
                             op: None,
                         });
                         ctx.request_repaint();
@@ -2713,15 +2915,8 @@ impl App {
             self.folder_title();
             // Select the file just edited, with its new size and date — in the pane it came
             // from; a closed tab or split falls back to the active pane.
-            let target = match self.editor_pane {
-                PaneId::Tab(i) if i < self.tabs.len() => (i, false),
-                PaneId::Split if self.split.is_some() => (0, true),
-                _ => (self.active_tab, self.active_pane && self.split.is_some()),
-            };
-            let (was_tab, was_pane) = match target {
-                (i, false) => (std::mem::replace(&mut self.active_tab, i), false),
-                (_, true) => (0, std::mem::replace(&mut self.active_pane, true)),
-            };
+            let pane = self.pane_or_active(self.editor_pane);
+            let (was_tab, was_pane) = self.borrow_pane(pane);
             self.reload(Some(editor.path));
             self.active_tab = was_tab;
             self.active_pane = was_pane;
@@ -2729,6 +2924,10 @@ impl App {
     }
 
     fn quit(&mut self) {
+        if !self.transfers.is_empty() {
+            self.dialog = Some(Dialog::StopTransfers);
+            return;
+        }
         self.allow_close = true;
         self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
@@ -3265,15 +3464,7 @@ impl App {
                     .map(|&i| self.entries[i].path.clone())
                     .collect();
             }
-            Action::DropInto { paths, dir, copy } => {
-                let label = if copy {
-                    tr("Copying…")
-                } else {
-                    tr("Moving…")
-                };
-                let right = self.active_pane && self.split.is_some();
-                self.paste_job(label, paths, dir, !copy, right);
-            }
+            Action::DropInto { paths, dir, copy } => self.paste_into(paths, dir, !copy),
             Action::AddPlaces(paths) => {
                 let folders: Vec<PathBuf> =
                     paths.into_iter().filter(|p| !self.in_places(p)).collect();
@@ -3622,25 +3813,19 @@ impl App {
     fn paste(&mut self, paths: Vec<PathBuf>, cut: bool) {
         // With the split on and no explicit destination, the active pane is the source and the
         // other one the destination; otherwise it lands in the active pane's own folder.
-        let (dir, dest_pane) = match (self.split.as_ref(), self.active_pane) {
-            (_, true) => (self.cwd.clone(), false),
-            (Some(split), false) => (split.cwd.clone(), true),
-            (None, false) => (self.cwd.clone(), false),
+        let dir = match (self.split.as_ref(), self.active_pane) {
+            (Some(split), false) => split.cwd.clone(),
+            _ => self.cwd.clone(),
         };
         if cut {
             self.clip = None;
         }
-        let label = if cut {
-            tr("Moving…")
-        } else {
-            tr("Copying…")
-        };
-        self.paste_job(label, paths, dir, cut, dest_pane);
+        self.paste_into(paths, dir, cut);
     }
 
     /// What a drop from another app turned out to be. Files go through the same paste
-    /// machinery as a clipboard paste, so `unique_name`'s never-overwrite applies and undo
-    /// records the copy; text opens the New Text File dialog filled with it; links are saved
+    /// machinery as a clipboard paste, so a taken name is asked about and undo records the
+    /// copy; text opens the New Text File dialog filled with it; links are saved
     /// as shortcut files — the address is written down, never fetched.
     fn accept_drop(&mut self, dropped: crate::dnd::Dropped) {
         if self.uri.is_some() {
@@ -4568,6 +4753,29 @@ impl App {
                 }
             });
         });
+    }
+
+    /// One card per copy or move: what, how far, how fast, and buttons to pause or cancel it.
+    fn transfer_panel(&mut self, ui: &mut Ui) {
+        let p = self.p();
+        let (card, radius) = (self.glass(p.surface), self.theme.radius());
+        ScrollArea::vertical()
+            .max_height(230.0)
+            // Its default is lower than one card.
+            .min_scrolled_height(230.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                for t in self.transfers.iter_mut().filter(|t| t.shown()) {
+                    ui.push_id(t.id, |ui| {
+                        egui::Frame::new()
+                            .fill(card)
+                            .corner_radius(CornerRadius::same(radius.min(8)))
+                            .inner_margin(Margin::symmetric(12, 8))
+                            .show(ui, |ui| t.card(ui, &p));
+                    });
+                }
+            });
     }
 
     fn folder(&mut self, ui: &mut Ui) {
@@ -5730,6 +5938,7 @@ impl App {
             Dialog::Properties(props) => self.thumbs.mime_for(&props.paths[0]).map(String::from),
             _ => None,
         };
+        let mut clash: Option<Choice> = None;
         // Extract answer: Some(false) extracts here, Some(true) asks where.
         let mut extract: Option<bool> = None;
         let frame = egui::Frame::popup(&ctx.global_style())
@@ -6000,6 +6209,99 @@ impl App {
                         edit.request_focus();
                         confirm = enter;
                     }
+                    Dialog::Clash {
+                        question,
+                        choices,
+                        all,
+                    } => {
+                        let c = &question.clashes[choices.len()];
+                        let name = |p: Option<&Path>| {
+                            p.and_then(Path::file_name)
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .into_owned()
+                        };
+                        ui.label(
+                            RichText::new(
+                                tr("%1 already exists").replace("%1", &name(Some(&c.dest))),
+                            )
+                            .size(16.0)
+                            .color(p.bright),
+                        );
+                        let folder = name(c.dest.parent());
+                        ui.label(
+                            RichText::new(tr("In the folder %1").replace("%1", &folder))
+                                .color(p.dim),
+                        );
+                        ui.add_space(10.0);
+                        egui::Grid::new("clash").spacing([14.0, 6.0]).show(ui, |ui| {
+                            let newer = |a: &transfer::Side, b: &transfer::Side| {
+                                a.modified > b.modified
+                            };
+                            for (title, side, newer) in [
+                                (tr("New"), &c.new, newer(&c.new, &c.old)),
+                                (tr("Existing"), &c.old, newer(&c.old, &c.new)),
+                            ] {
+                                ui.label(RichText::new(title).color(p.dim));
+                                ui.label(if side.is_dir {
+                                    tr("Folder")
+                                } else {
+                                    files::human_size(side.size)
+                                });
+                                ui.label(side.modified.map(files::format_time).unwrap_or_default());
+                                if newer {
+                                    ui.label(RichText::new(tr("newer")).color(p.accent));
+                                }
+                                ui.end_row();
+                            }
+                        });
+                        ui.add_space(8.0);
+                        if c.can_replace {
+                            ui.label(
+                                RichText::new(tr("Replace moves the existing one to the trash."))
+                                    .color(p.dim)
+                                    .size(12.0),
+                            );
+                        }
+                        let left = question.clashes.len() - choices.len() - 1;
+                        if left > 0 {
+                            ui.add_space(4.0);
+                            ui.checkbox(all, trn("Do the same for %n more", left));
+                        }
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let keep = egui::Button::new(
+                                    RichText::new(tr("Keep Both")).color(p.on_accent),
+                                )
+                                .fill(p.accent);
+                                if ui.add(keep).clicked() || enter {
+                                    clash = Some(Choice::KeepBoth);
+                                }
+                                if c.can_replace && ui.button(tr("Replace")).clicked() {
+                                    clash = Some(Choice::Replace);
+                                }
+                                if ui.button(tr("Skip")).clicked() {
+                                    clash = Some(Choice::Skip);
+                                }
+                                if ui.button(tr("Cancel")).clicked() {
+                                    close = true;
+                                }
+                            });
+                        });
+                    }
+                    Dialog::StopTransfers => {
+                        ui.label(
+                            RichText::new(tr("Files are still being copied"))
+                                .size(16.0)
+                                .color(p.bright),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(tr(
+                            "Quitting stops them. Items already finished stay; an unfinished one is removed.",
+                        ));
+                        confirm = enter;
+                    }
                     Dialog::Delete { paths } => {
                         ui.label(
                             RichText::new(trn("Permanently delete %n items?", paths.len()))
@@ -6239,6 +6541,7 @@ impl App {
                         | Dialog::OpenWith { .. }
                         | Dialog::AskWrite { .. }
                         | Dialog::BulkRename { .. }
+                        | Dialog::Clash { .. }
                 ) {
                     ui.add_space(10.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -6249,11 +6552,15 @@ impl App {
                             Dialog::Format { .. } => tr("Format"),
                             Dialog::Compress { .. } => tr("Compress"),
                             Dialog::Unlock { .. } => tr("Unlock"),
+                            Dialog::StopTransfers => tr("Stop and Quit"),
                             _ => tr("Delete"),
                         };
                         let fill = if matches!(
                             dialog,
-                            Dialog::Delete { .. } | Dialog::ChangedOnDisk | Dialog::Format { .. }
+                            Dialog::Delete { .. }
+                                | Dialog::ChangedOnDisk
+                                | Dialog::Format { .. }
+                                | Dialog::StopTransfers
                         ) {
                             p.red
                         } else {
@@ -6310,6 +6617,8 @@ impl App {
                 self.after_save = None;
             }
             self.dialog = None;
+        } else if let Some(choice) = clash {
+            self.answer_clash(choice);
         } else if let Some(answer) = unsaved {
             self.dialog = None;
             match answer {
@@ -6329,10 +6638,7 @@ impl App {
         } else if confirm {
             // The dialog was opened from the active pane; its result lands there, not in
             // whichever pane happens to be active when Enter is pressed.
-            let (was_tab, was_pane) = match self.dialog_pane {
-                PaneId::Tab(i) => (std::mem::replace(&mut self.active_tab, i), false),
-                PaneId::Split => (0, std::mem::replace(&mut self.active_pane, true)),
-            };
+            let (was_tab, was_pane) = self.borrow_pane(self.dialog_pane);
             self.confirm();
             self.active_tab = was_tab;
             self.active_pane = was_pane;
@@ -6587,6 +6893,14 @@ impl App {
                     });
                 }
             }
+            Some(Dialog::StopTransfers) => {
+                for t in &self.transfers {
+                    t.progress.cancel();
+                }
+                self.quit_after_transfers = true;
+            }
+            // Its buttons answer it.
+            Some(Dialog::Clash { .. }) => {}
             // Open With still loading, or with no apps: nothing to do.
             Some(Dialog::OpenWith { .. })
             | Some(Dialog::Help)
@@ -6623,28 +6937,33 @@ impl App {
 
     /// Theme, language and folder changes are polled once a second; all three are tiny reads.
     fn poll(&mut self, ctx: &egui::Context) {
+        if self.dialog.is_none()
+            && let Some(question) = self.questions.pop_front()
+        {
+            self.dialog = Some(Dialog::Clash {
+                question,
+                choices: Vec::new(),
+                all: false,
+            });
+        }
+        if !self.transfers.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        } else if std::mem::take(&mut self.quit_after_transfers) {
+            self.quit();
+        }
         while let Ok(done) = self.rx.try_recv() {
             if done.job {
                 self.busy = self.busy.saturating_sub(1);
                 // Refresh the pane the work was aimed at, not whichever is active now. A closed
                 // tab (or a split that died meanwhile) falls back to the active pane.
-                let target = match done.pane {
-                    PaneId::Tab(i) if i < self.tabs.len() => (i, false),
-                    PaneId::Split if self.split.is_some() => (0, true),
-                    _ => (self.active_tab, self.active_pane && self.split.is_some()),
-                };
-                let was_tab = self.active_tab;
-                let was_pane = self.active_pane;
-                match target {
-                    (i, false) => self.active_tab = i,
-                    (_, true) => self.active_pane = true,
-                }
+                let target = self.pane_or_active(done.pane);
+                let (was_tab, was_pane) = self.borrow_pane(target);
                 self.refresh();
                 // A move between the halves changes both.
                 if self.split.is_some() {
                     let other = match target {
-                        (_, true) => PaneId::Tab(was_tab),
-                        _ => PaneId::Split,
+                        PaneId::Split => PaneId::Tab(was_tab),
+                        PaneId::Tab(_) => PaneId::Split,
                     };
                     let cwd = match other {
                         PaneId::Tab(i) => self.tabs[i].cwd.clone(),
@@ -6659,17 +6978,6 @@ impl App {
                     && done.result.is_ok()
                 {
                     self.record(op);
-                }
-                // A finished paste reports what it did; its Op is recorded here, on the UI thread.
-                if let Some((cut, pairs)) = done.pasted
-                    && !pairs.is_empty()
-                {
-                    let (from, to): (Vec<_>, Vec<_>) = pairs.iter().cloned().unzip();
-                    self.record(if cut {
-                        Op::Move { from, to }
-                    } else {
-                        Op::Copy { from, to }
-                    });
                 }
                 if let Some(paths) = self.trash_pending.take()
                     && done.result.is_ok()
@@ -6841,6 +7149,13 @@ impl App {
                     self.scanning_devices = false;
                     self.devices = list;
                 }
+                Loaded::Clashes(question) => {
+                    if let Some(t) = self.transfers.iter_mut().find(|t| t.id == question.id) {
+                        t.asking = true;
+                    }
+                    self.questions.push_back(question);
+                }
+                Loaded::Transferred { id, report } => self.transferred(id, report),
                 Loaded::Mounted(Ok(path)) => {
                     self.busy = self.busy.saturating_sub(1);
                     self.status = None;
@@ -6905,14 +7220,7 @@ impl App {
                             // `reload` takes `&mut App` and reaches the active pane through Deref,
                             // so it is called on `self` with the routing index stashed in the
                             // active slots for its duration.
-                            let (was_tab, was_pane) = match id {
-                                PaneId::Tab(i) => {
-                                    (std::mem::replace(&mut self.active_tab, i), false)
-                                }
-                                PaneId::Split => {
-                                    (0, std::mem::replace(&mut self.active_pane, true))
-                                }
-                            };
+                            let (was_tab, was_pane) = self.borrow_pane(id);
                             self.reload(None);
                             self.active_tab = was_tab;
                             self.active_pane = was_pane;
@@ -7055,6 +7363,128 @@ impl eframe::App for App {
     }
 }
 
+impl Transfer {
+    fn shown(&self) -> bool {
+        !self.asking && self.started.elapsed() > Duration::from_millis(500)
+    }
+
+    fn card(&mut self, ui: &mut Ui, p: &Palette) {
+        let progress = self.progress.clone();
+        let (paused, cancelled, stage) =
+            (progress.paused(), progress.cancelled(), progress.stage());
+        let bytes = progress.bytes.load(std::sync::atomic::Ordering::Relaxed);
+        let total = progress
+            .total_bytes
+            .load(std::sync::atomic::Ordering::Relaxed);
+        // Measured twice a second and smoothed, or the numbers would be a blur.
+        let (at, before, speed) = self.sample;
+        let gap = at.elapsed().as_secs_f64();
+        if paused || stage != Stage::Copying {
+            self.sample = (Instant::now(), bytes, speed);
+        } else if gap > 0.5 {
+            let now = bytes.saturating_sub(before) as f64 / gap;
+            let speed = if speed == 0.0 {
+                now
+            } else {
+                speed * 0.7 + now * 0.3
+            };
+            self.sample = (Instant::now(), bytes, speed);
+        }
+        let speed = self.sample.2;
+        let counted = stage != Stage::Counting;
+        let fraction = if counted { progress.fraction() } else { 0.0 };
+
+        ui.spacing_mut().item_spacing.y = 5.0;
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if icon_button(ui, '\u{f00d}', !cancelled, &tr("Cancel")).clicked() {
+                    progress.cancel();
+                }
+                let (icon, tip) = if paused {
+                    ('\u{f04b}', tr("Resume"))
+                } else {
+                    ('\u{f04c}', tr("Pause"))
+                };
+                let can = !cancelled && stage != Stage::Finishing;
+                if icon_button(ui, icon, can, &tip).clicked() {
+                    progress.toggle_pause();
+                }
+                if counted {
+                    let percent = format!("{:.0}%", (fraction * 100.0).floor());
+                    ui.label(RichText::new(percent).color(p.bright));
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new(&self.title).color(p.bright)).truncate());
+                });
+            });
+        });
+
+        let (bar, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
+        resp.widget_info(|| {
+            let mut info = egui::WidgetInfo::new(egui::Role::ProgressIndicator);
+            info.label = Some(self.title.clone());
+            info.value = Some(f64::from(fraction));
+            info
+        });
+        let shown = ui
+            .ctx()
+            .animate_value_with_time(resp.id, fraction, 0.2)
+            .clamp(0.0, 1.0);
+        let round = CornerRadius::same(3);
+        ui.painter()
+            .rect_filled(bar, round, p.muted.gamma_multiply(0.45));
+        let mut done = bar;
+        done.set_width(bar.width() * shown);
+        let color = if paused || cancelled { p.dim } else { p.accent };
+        ui.painter().rect_filled(done, round, color);
+
+        let amount = tr("%1 of %2")
+            .replace("%2", &files::human_size(total))
+            .replace("%1", &files::human_size(bytes.min(total)));
+        let (left, right) = if cancelled {
+            (tr("Cancelling…"), String::new())
+        } else if paused {
+            (tr("Paused"), if counted { amount } else { String::new() })
+        } else {
+            match stage {
+                Stage::Counting => (tr("Counting files…"), String::new()),
+                Stage::Waiting => (tr("Waiting for the drive to be free…"), amount),
+                Stage::Finishing => (tr("Finishing writing to the drive…"), amount),
+                Stage::Copying => {
+                    let mut facts = amount;
+                    if speed >= 1.0 {
+                        let rate = tr("%1/s").replace("%1", &files::human_size(speed as u64));
+                        let rest = total.saturating_sub(bytes) as f64 / speed;
+                        let rest = tr("%1 left").replace("%1", &duration(rest as u64));
+                        facts = format!("{facts} · {rate} · {rest}");
+                    }
+                    (progress.current(), facts)
+                }
+            }
+        };
+        let small = |text: String| RichText::new(text).size(12.0).color(p.dim);
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(small(right));
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(egui::Label::new(small(left)).truncate());
+                });
+            });
+        });
+    }
+}
+
+/// A rough time to go; the units read the same in every language Ferry has.
+fn duration(secs: u64) -> String {
+    match secs {
+        // In steps of five, so it counts down instead of flickering.
+        0..60 => format!("{} s", (secs / 5 + 1) * 5),
+        60..3600 => format!("{} min", secs.div_ceil(60)),
+        _ => format!("{} h {} min", secs / 3600, secs % 3600 / 60),
+    }
+}
+
 impl App {
     fn draw(&mut self, ui: &mut Ui) {
         let p = self.p();
@@ -7065,6 +7495,12 @@ impl App {
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.dialog = Some(Dialog::Unsaved { quit: true });
+        } else if ctx.input(|i| i.viewport().close_requested())
+            && !self.allow_close
+            && !self.transfers.is_empty()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.dialog = Some(Dialog::StopTransfers);
         }
         if self.dialog.is_none() {
             self.keys(ui);
@@ -7096,6 +7532,17 @@ impl App {
             )
             .show_separator_line(false)
             .show(ui, |ui| self.status_bar(ui));
+        // A quick copy is over before a panel would be worth looking at.
+        if self.transfers.iter().any(Transfer::shown) {
+            Panel::bottom("transfers")
+                .frame(
+                    egui::Frame::new()
+                        .fill(self.glass(p.sidebar))
+                        .inner_margin(Margin::symmetric(10, 6)),
+                )
+                .show_separator_line(false)
+                .show(ui, |ui| self.transfer_panel(ui));
+        }
         Panel::left("places")
             .frame(
                 egui::Frame::new()
@@ -8218,6 +8665,8 @@ mod columns_tests {
             let x = if mode == ViewMode::Grid { 390.0 } else { 280.0 };
             let file = find(&ctx, &mut app, x, &dir.join("file"));
             drag(&ctx, &mut app, file, folder);
+            app.answer_clash(Choice::KeepBoth);
+            settle(&ctx, &mut app);
 
             assert!(!dir.join("file").exists(), "{} moved it", mode.name());
             assert_eq!(std::fs::read_to_string(dir.join("a/file")).unwrap(), "kept");
@@ -8905,6 +9354,31 @@ mod tabs_tests {
 #[cfg(test)]
 mod split_tests {
     use super::*;
+
+    #[test]
+    fn a_background_reload_leaves_the_active_pane_and_tab_alone() {
+        let dir = std::env::temp_dir().join(format!("ferry-split-reload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for name in ["a/left", "b/right"] {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+        }
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, dir.join("a"), None);
+        app.apply(Action::NewTab);
+        settle(&ctx, &mut app);
+        app.apply(Action::ToggleSplit);
+        app.active_pane = true;
+        app.apply(Action::Go(dir.join("b")));
+        settle(&ctx, &mut app);
+        for (pane, cwd) in [(PaneId::Tab(1), "a"), (PaneId::Split, "b")] {
+            app.load_into(pane, dir.join(cwd), None, false, false);
+            settle(&ctx, &mut app);
+            assert!(app.active_pane && app.active_tab == 1);
+            assert_eq!(app.entries[0].name, "right");
+            assert_eq!(app.tabs[1].entries[0].name, "left");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
     use egui::{PointerButton, Pos2, RawInput};
 
     fn settle(ctx: &egui::Context, app: &mut App) {
@@ -9105,6 +9579,8 @@ mod split_tests {
         app.apply(Action::Cut);
         app.apply(Action::SwitchPane);
         app.apply(Action::Paste);
+        settle(&ctx, &mut app);
+        app.answer_clash(Choice::KeepBoth);
         settle(&ctx, &mut app);
         assert!(
             dir.join("b/f (1).txt").exists(),
@@ -10093,6 +10569,8 @@ mod drop_tests {
             },
         );
         settle(&ctx, &mut app);
+        app.answer_clash(Choice::KeepBoth);
+        settle(&ctx, &mut app);
         assert_eq!(
             std::fs::read_to_string(dir.join("dst/a.txt")).unwrap(),
             "old",
@@ -10427,14 +10905,16 @@ mod gvfs_tests {
         });
         assert!(read_only(&app) && app.busy == 0);
         app.status = None;
-        app.paste_job(
-            "Copying…".into(),
+        app.paste_into(
             vec![file.clone()],
             PathBuf::from("smb://server/share"),
             false,
-            true,
         );
-        assert!(read_only(&app) && app.busy == 0, "{:?}", app.status);
+        assert!(
+            read_only(&app) && app.transfers.is_empty(),
+            "{:?}",
+            app.status
+        );
 
         // Opening a folder inside the share asks gio again; the stub refuses it and the
         // pane keeps showing the share.
@@ -10475,5 +10955,152 @@ mod gvfs_tests {
             app.status
         );
         std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+    use egui_kittest::kittest::Queryable;
+
+    fn settle(ctx: &egui::Context, app: &mut App) {
+        for _ in 0..30 {
+            std::thread::sleep(Duration::from_millis(10));
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.poll(ui.ctx());
+                app.draw(ui);
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    /// src/ and dst/ both holding 0.txt to 3.txt, with dst/ on screen.
+    fn clashing(name: &str) -> (egui::Context, App, PathBuf, Vec<PathBuf>) {
+        let dir = std::env::temp_dir().join(format!("ferry-app-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for sub in ["src", "dst"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+            for i in 0..4 {
+                std::fs::write(dir.join(format!("{sub}/{i}.txt")), sub).unwrap();
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, dir.join("dst"), None);
+        settle(&ctx, &mut app);
+        let paths = (0..4).map(|i| dir.join(format!("src/{i}.txt"))).collect();
+        (ctx, app, dir, paths)
+    }
+
+    #[test]
+    fn taken_names_are_asked_about_one_by_one_or_all_at_once() {
+        let (ctx, mut app, dir, paths) = clashing("clash");
+        app.paste(paths.clone(), false);
+        settle(&ctx, &mut app);
+        assert!(matches!(&app.dialog, Some(Dialog::Clash { question, .. })
+            if question.clashes.len() == 4));
+        app.answer_clash(Choice::Skip);
+        if let Some(Dialog::Clash { choices, all, .. }) = &mut app.dialog {
+            assert_eq!(choices.len(), 1, "the next one is asked about");
+            *all = true;
+        }
+        app.answer_clash(Choice::KeepBoth);
+        settle(&ctx, &mut app);
+        assert!(app.dialog.is_none() && app.transfers.is_empty());
+        assert!(!dir.join("dst/0 (1).txt").exists());
+        for i in 1..4 {
+            assert!(dir.join(format!("dst/{i} (1).txt")).exists());
+        }
+        assert_eq!(app.entries.len(), 7, "the folder shows them");
+
+        // Closing the question cancels, and there is nothing new to undo.
+        let undo = app.undo.len();
+        app.paste(paths, true);
+        settle(&ctx, &mut app);
+        app.dialog = None;
+        settle(&ctx, &mut app);
+        assert!(app.transfers.is_empty() && app.undo.len() == undo);
+        assert!(dir.join("src/0.txt").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn quitting_during_a_transfer_asks_and_cleans_up() {
+        let (ctx, mut app, dir, _) = clashing("quit");
+        std::fs::create_dir(dir.join("new")).unwrap();
+        std::fs::write(dir.join("new/f"), "f").unwrap();
+        app.paste_into(vec![dir.join("new")], dir.join("dst"), true);
+        app.transfers[0].progress.toggle_pause();
+        // The pause may land after so small a move is done; only a waiting one is of interest.
+        settle(&ctx, &mut app);
+        if !app.transfers.is_empty() {
+            app.quit();
+            assert!(!app.allow_close && matches!(app.dialog, Some(Dialog::StopTransfers)));
+            app.confirm();
+            settle(&ctx, &mut app);
+            assert!(app.allow_close && app.transfers.is_empty());
+            assert!(dir.join("new/f").exists());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_half_undone_move_keeps_the_rest_to_undo() {
+        let (_, mut app, dir, _) = clashing("half");
+        let p = |s: &str| PathBuf::from(s);
+        let op = Op::Move {
+            from: vec![p("/a/1"), p("/a/2")],
+            to: vec![p("/b/1"), p("/b/2")],
+            replaced: vec![],
+        };
+        let report = transfer::Report {
+            moved: vec![(p("/b/2"), p("/a/2"))],
+            ..Default::default()
+        };
+        app.reversed(true, op, &report);
+        assert!(matches!(&app.undo[..], [Op::Move { from, to, .. }]
+            if from == &[p("/a/1")] && to == &[p("/b/1")]));
+        assert!(matches!(&app.redo[..], [Op::Move { from, to, .. }]
+            if from == &[p("/a/2")] && to == &[p("/b/2")]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_transfer_card_pauses_and_cancels() {
+        let progress = Arc::new(transfer::Progress::default());
+        let mut t = Transfer {
+            id: 1,
+            title: "Copying a to b".into(),
+            progress: progress.clone(),
+            started: Instant::now(),
+            asking: false,
+            sample: (Instant::now(), 0, 0.0),
+            reverses: None,
+        };
+        assert!(!t.shown(), "a quick copy shows no panel");
+        t.started -= Duration::from_secs(1);
+        assert!(t.shown());
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(vec2(500.0, 120.0))
+            .allow_missing_glyphs()
+            .build_ui(move |ui| {
+                let p = Theme::new(ui.ctx()).palette;
+                t.card(ui, &p);
+            });
+        harness.get_by_label("Pause").click();
+        harness.run();
+        assert!(progress.paused());
+        harness.get_by_label("Resume").click();
+        harness.run();
+        assert!(!progress.paused());
+        harness.get_by_label("Cancel").click();
+        harness.run();
+        assert!(progress.cancelled());
+    }
+
+    #[test]
+    fn times_to_go_read_naturally() {
+        assert_eq!(duration(3), "5 s");
+        assert_eq!(duration(61), "2 min");
+        assert_eq!(duration(3 * 3600 + 120), "3 h 2 min");
     }
 }
