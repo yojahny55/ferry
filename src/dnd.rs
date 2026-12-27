@@ -87,6 +87,8 @@ struct State {
     /// Selection offers made to this device (other clients' clipboard). Ferry never accepts
     /// them, but they must not pile up: the previous one is destroyed when a new one arrives.
     selection: Option<WlDataOffer>,
+    /// The mouse, while there is one: its presses start drags.
+    pointer: Option<WlPointer>,
 }
 
 /// The objects this module made on winit's connection; never dropped (see the top of the file).
@@ -238,7 +240,6 @@ impl Dnd {
         let qh = queue.handle();
         let seat: WlSeat = globals.bind(&qh, 1..=7, ()).ok()?;
         let manager: WlDataDeviceManager = globals.bind(&qh, 3..=3, ()).ok()?;
-        let _pointer = seat.get_pointer(&qh, ());
         let device = manager.get_data_device(&seat, &qh, ());
 
         let (drop_tx, drop_rx) = channel();
@@ -254,6 +255,7 @@ impl Dnd {
             drag: None,
             drag_serial: 0,
             selection: None,
+            pointer: None,
         };
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
@@ -368,13 +370,27 @@ impl Dispatch<WlRegistry, GlobalListContents> for State {
 
 impl Dispatch<WlSeat, ()> for State {
     fn event(
-        _: &mut Self,
-        _: &WlSeat,
-        _: wl_seat::Event,
+        state: &mut Self,
+        seat: &WlSeat,
+        event: wl_seat::Event,
         _: &(),
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
+        // Asking for a pointer the seat doesn't have is a protocol error that ends the program,
+        // and a mouse can be plugged in later.
+        if let wl_seat::Event::Capabilities { capabilities } = event {
+            let has =
+                matches!(capabilities, WEnum::Value(c) if c.contains(wl_seat::Capability::Pointer));
+            if has && state.pointer.is_none() {
+                state.pointer = Some(seat.get_pointer(qh, ()));
+            } else if !has
+                && let Some(pointer) = state.pointer.take()
+                && pointer.version() >= 3
+            {
+                pointer.release();
+            }
+        }
     }
 }
 
