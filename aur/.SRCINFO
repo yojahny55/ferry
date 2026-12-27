@@ -1,6 +1,6 @@
 pkgbase = ferry-fm
 	pkgdesc = Keyboard-first file manager for Omarchy and Hyprland that follows your theme live
-	pkgver = 0.5.0
+	pkgver = 0.6.0
 	pkgrel = 1
 	url = https://github.com/yojahny55/ferry
 	arch = x86_64
@@ -30,7 +30,7 @@ pkgbase = ferry-fm
 	optdepends = ffmpegthumbnailer: video previews
 	optdepends = lz4: extract single .lz4 files
 	optdepends = xdg-desktop-portal: choose where to extract (Extract To…)
-	source = ferry-0.5.0.tar.gz::https://github.com/yojahny55/ferry/archive/refs/tags/v0.5.0.tar.gz
-	sha256sums = 5fd896da605022786e705686ec81ce4636ab7d392d5feea9ce1d19dfe5452dcd
+	source = ferry-0.6.0.tar.gz::https://github.com/yojahny55/ferry/archive/refs/tags/v0.6.0.tar.gz
+	sha256sums = ae543518356b6c3e8378613738f7160c9e32a70839b14eb9e9541654b53a5e22
 
 pkgname = ferry-fm
