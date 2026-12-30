@@ -182,6 +182,16 @@ This puts Ferry in the app launcher (Super + Space). Building needs Rust 1.95 or
 xdg-mime default ferry.desktop inode/directory
 ```
 
+Omarchy's own package leaves "Show in folder" to the Files app. To have Ferry answer it, run this
+and log in again:
+
+```sh
+mkdir -p ~/.local/share/dbus-1/services
+ln -s /usr/share/ferry/ferry-file-manager1.service ~/.local/share/dbus-1/services/
+```
+
+Packages from this repository answer it without that step.
+
 To open it with Super+E on Omarchy, add this to `~/.config/hypr/bindings.lua`:
 
 ```lua
